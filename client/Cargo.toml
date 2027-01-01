@@ -1,0 +1,23 @@
+[package]
+name = "izleme-client"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "Izleme"
+path = "src/main.rs"
+
+[dependencies]
+izleme-shared = { path = "../shared" }
+izleme-server = { path = "../server" }
+eframe = { version = "0.31", features = ["persistence"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"

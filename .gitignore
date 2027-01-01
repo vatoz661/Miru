@@ -1,0 +1,9 @@
+/target
+/dist
+/bin/*.exe
+/bin/*.dll
+/bin/*.zip
+/bin/*.7z
+*.log
+.DS_Store
+Thumbs.db

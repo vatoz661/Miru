@@ -1,0 +1,17 @@
+[package]
+name = "izleme-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+izleme-shared = { path = "../shared" }
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+futures-util = "0.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
