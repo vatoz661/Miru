@@ -21,14 +21,15 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use izleme_shared::{
-    decode_header_utf8, now_unix_ms, ClientMessage, MediaSource, ServerMessage, SharedSubtitle,
+    decode_header_utf8, now_unix_ms, ClientMessage, MediaSource, ServerMessage, SharedFileTransfer,
+    SharedSubtitle,
 };
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-use crate::room::{generate_user_id, AppState, StoredSubtitle};
+use crate::room::{generate_user_id, AppState, StoredFileTransfer, StoredSubtitle};
 pub use crate::transcode::{detect_best_encoder, find_ffmpeg_binary, StreamProfile, VideoEncoder};
 
 const WEBRTC_SHARE_HTML: &str = include_str!("webrtc_page.html");
@@ -109,6 +110,57 @@ impl EmbeddedServer {
     pub fn set_stream_profile(&self, profile: StreamProfile) {
         let mut guard = self.state.stream_profile.blocking_write();
         *guard = profile;
+    }
+
+    /// Ev sahibinin bilgisayarındaki bir dosyayı kopyalamadan doğrudan odaya indirilebilir olarak ekler.
+    pub fn register_local_transfer(
+        &self,
+        room_code: &str,
+        sender_name: &str,
+        path: PathBuf,
+    ) -> Result<SharedFileTransfer, String> {
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("Dosya bilgisi okunamadı: {e}"))?;
+        let size_bytes = meta.len();
+        let file_name = path
+            .file_name()
+            .map(|n| sanitize_filename(&n.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "dosya.bin".to_string());
+
+        let code = room_code.trim().to_uppercase();
+        let id = generate_user_id();
+        let info = SharedFileTransfer {
+            id: id.clone(),
+            file_name: file_name.clone(),
+            size_bytes,
+            sender_name: sanitize_name(sender_name),
+            download_path: format!("/transfer/{code}/{id}"),
+            created_at_ms: now_unix_ms(),
+        };
+
+        let mut rooms = self.state.rooms.blocking_write();
+        let room = rooms
+            .get_mut(&code)
+            .ok_or_else(|| "Oda bulunamadı.".to_string())?;
+        room.transfers.push(StoredFileTransfer {
+            info: info.clone(),
+            path,
+            is_temp_staged: false,
+        });
+        let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
+        let sys_msg = room.push_chat(
+            "system".into(),
+            "Sistem".into(),
+            format!(
+                "{} indirilebilir dosya paylaştı: {} ({:.1} MB) — 'Dosyalar' sekmesinden indirebilirsin.",
+                info.sender_name, file_name, size_mb
+            ),
+            true,
+        );
+        room.broadcast(&ServerMessage::FileTransferAdded { file: info.clone() });
+        room.broadcast(&ServerMessage::ChatBroadcast { message: sys_msg });
+        Ok(info)
     }
 
     pub fn stop(&mut self) {
@@ -210,6 +262,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .get(subtitle_download_handler)
                 .layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
+        .route(
+            "/transfer/{room_code}/upload",
+            post(transfer_upload_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/transfer/{room_code}/{transfer_id}", get(transfer_download_handler))
         .with_state(state)
 }
 
@@ -475,6 +532,20 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
             }
+            ClientMessage::RemoveSharedFile { transfer_id } => {
+                if let Some(code) = &current_room {
+                    let mut rooms = state.rooms.write().await;
+                    if let Some(room) = rooms.get_mut(code) {
+                        if let Some(pos) = room.transfers.iter().position(|t| t.info.id == transfer_id) {
+                            let removed = room.transfers.remove(pos);
+                            if removed.is_temp_staged {
+                                let _ = tokio::fs::remove_file(&removed.path).await;
+                            }
+                            room.broadcast(&ServerMessage::FileTransferRemoved { transfer_id });
+                        }
+                    }
+                }
+            }
             ClientMessage::JoinShareChannel { room_code, .. } => {
                 let code = room_code.trim().to_uppercase();
                 let mut rooms = state.rooms.write().await;
@@ -522,11 +593,153 @@ async fn hosted_media_handler(
     let Some(path) = state.get_hosted_file().await else {
         return (StatusCode::NOT_FOUND, "Yayınlanan yerel video yok.").into_response();
     };
+    serve_ranged_file(path, headers, state).await
+}
 
+/// Arkadaşın (veya herhangi bir katılımcının) tam video/dosya yüklediği streaming endpoint.
+/// Bellek şişmeden (< 2 MB RAM) doğrudan diske yazar, bitince odaya duyurur.
+async fn transfer_upload_handler(
+    Path(room_code): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> impl IntoResponse {
+    let code = room_code.trim().to_uppercase();
+    {
+        let rooms = state.rooms.read().await;
+        if !rooms.contains_key(&code) {
+            return (StatusCode::NOT_FOUND, "Oda bulunamadı").into_response();
+        }
+    }
+
+    let file_name = headers
+        .get("x-file-name-hex")
+        .and_then(|v| v.to_str().ok())
+        .and_then(decode_header_utf8)
+        .map(|s| sanitize_filename(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "video.mkv".to_string());
+
+    let sender_name = headers
+        .get("x-sender-name-hex")
+        .and_then(|v| v.to_str().ok())
+        .and_then(decode_header_utf8)
+        .map(|s| sanitize_name(&s))
+        .unwrap_or_else(|| "Arkadaş".to_string());
+
+    let id = generate_user_id();
+    let stage_dir = std::env::temp_dir().join("izleme_transfers");
+    let _ = tokio::fs::create_dir_all(&stage_dir).await;
+    let stage_path = stage_dir.join(format!("{code}_{id}_{file_name}"));
+
+    let mut file = match tokio::fs::File::create(&stage_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Geçici dosya oluşturulamadı: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(bytes) if !bytes.is_empty() => {
+                if let Err(e) = file.write_all(&bytes).await {
+                    let _ = tokio::fs::remove_file(&stage_path).await;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Disk yazma hatası: {e}"),
+                    )
+                        .into_response();
+                }
+                total_bytes += bytes.len() as u64;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&stage_path).await;
+                return (StatusCode::BAD_REQUEST, "Yükleme yarıda kesildi").into_response();
+            }
+        }
+    }
+
+    if total_bytes == 0 {
+        let _ = tokio::fs::remove_file(&stage_path).await;
+        return (StatusCode::BAD_REQUEST, "Boş dosya").into_response();
+    }
+    let _ = file.flush().await;
+    drop(file);
+
+    let info = SharedFileTransfer {
+        id: id.clone(),
+        file_name: file_name.clone(),
+        size_bytes: total_bytes,
+        sender_name: sender_name.clone(),
+        download_path: format!("/transfer/{code}/{id}"),
+        created_at_ms: now_unix_ms(),
+    };
+
+    let mut rooms = state.rooms.write().await;
+    let Some(room) = rooms.get_mut(&code) else {
+        let _ = tokio::fs::remove_file(&stage_path).await;
+        return (StatusCode::NOT_FOUND, "Oda kapatıldı").into_response();
+    };
+
+    room.transfers.push(StoredFileTransfer {
+        info: info.clone(),
+        path: stage_path,
+        is_temp_staged: true,
+    });
+    let size_mb = total_bytes as f64 / (1024.0 * 1024.0);
+    let sys_msg = room.push_chat(
+        "system".into(),
+        "Sistem".into(),
+        format!(
+            "{sender_name} dosya gönderdi: {file_name} ({size_mb:.1} MB) — 'Dosyalar' sekmesinden indirebilirsin."
+        ),
+        true,
+    );
+    room.broadcast(&ServerMessage::FileTransferAdded { file: info });
+    room.broadcast(&ServerMessage::ChatBroadcast { message: sys_msg });
+    (StatusCode::OK, "ok").into_response()
+}
+
+/// Paylaşılan dosyayı HTTP Range (yarıda kalırsa devam etme!) + 16 KB pacing ile indirir.
+async fn transfer_download_handler(
+    Path((room_code, transfer_id)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let code = room_code.trim().to_uppercase();
+    let path_opt = {
+        let rooms = state.rooms.read().await;
+        rooms.get(&code).and_then(|r| {
+            r.transfers
+                .iter()
+                .find(|t| t.info.id == transfer_id)
+                .map(|t| t.path.clone())
+        })
+    };
+
+    let Some(path) = path_opt else {
+        return (StatusCode::NOT_FOUND, "Paylaşılan dosya bulunamadı.").into_response();
+    };
+    serve_ranged_file(path, headers, state).await
+}
+
+async fn serve_ranged_file(
+    path: PathBuf,
+    headers: HeaderMap,
+    state: Arc<AppState>,
+) -> axum::response::Response {
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(_) => {
-            return (StatusCode::NOT_FOUND, "Video dosyası açılamadı.").into_response();
+            return (StatusCode::NOT_FOUND, "Dosya açılamadı.").into_response();
         }
     };
 
@@ -551,7 +764,7 @@ async fn hosted_media_handler(
         }
 
         let chunk_len = end - start + 1;
-        let stream = throttled_file_stream(file, chunk_len, state.clone());
+        let stream = throttled_file_stream(file, chunk_len, state);
 
         return (
             StatusCode::PARTIAL_CONTENT,
@@ -569,7 +782,7 @@ async fn hosted_media_handler(
             .into_response();
     }
 
-    let stream = throttled_file_stream(file, total_len, state.clone());
+    let stream = throttled_file_stream(file, total_len, state);
     (
         StatusCode::OK,
         [

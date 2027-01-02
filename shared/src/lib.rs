@@ -102,6 +102,17 @@ pub struct SharedSubtitle {
     pub download_path: String,
 }
 
+/// Odada paylaşılan indirilebilir dosya bilgisi (çift yönlü: Ev Sahibi <-> Arkadaş).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SharedFileTransfer {
+    pub id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub sender_name: String,
+    pub download_path: String,
+    pub created_at_ms: u64,
+}
+
 /// Odanın tüm anlık özeti.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoomSnapshot {
@@ -111,6 +122,8 @@ pub struct RoomSnapshot {
     pub chat_history: Vec<ChatMessage>,
     #[serde(default)]
     pub active_subtitle: Option<SharedSubtitle>,
+    #[serde(default)]
+    pub shared_files: Vec<SharedFileTransfer>,
 }
 
 /// WebRTC UDP ekran paylaşımı sinyal verisi (SDP Offer/Answer veya ICE Candidate).
@@ -170,6 +183,10 @@ pub enum ClientMessage {
     Ping {
         client_time_ms: u64,
     },
+    /// Paylaşılan bir dosyayı listeden kaldırır.
+    RemoveSharedFile {
+        transfer_id: String,
+    },
     /// Tarayıcı WebRTC ekran paylaşımı sinyal odasına katılır.
     JoinShareChannel {
         room_code: String,
@@ -211,6 +228,12 @@ pub enum ServerMessage {
     },
     SubtitleShared {
         subtitle: SharedSubtitle,
+    },
+    FileTransferAdded {
+        file: SharedFileTransfer,
+    },
+    FileTransferRemoved {
+        transfer_id: String,
     },
     Pong {
         client_time_ms: u64,

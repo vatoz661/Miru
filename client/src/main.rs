@@ -5,6 +5,7 @@ mod lan;
 mod mpv_ipc;
 mod net;
 mod theme;
+mod transfer;
 mod upnp;
 mod video_host;
 

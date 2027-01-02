@@ -14,6 +14,7 @@ Node.js, Electron ve bulut sunucu gerektirmeyen; **Radmin VPN**, Tailscale, Hama
   3. **Doğrudan P2P (Otomatik UPnP — Radmin'siz):** Modem destekliyorsa tek tıkla UPnP port yönlendirmesi açarak Radmin VPN'e gerek kalmadan doğrudan P2P bağlantı kur.
   4. **YouTube / Direkt Video / HLS Linkleri:** `yt-dlp` entegrasyonu ile doğrudan `mpv.exe` içinde oynatma.
   5. **Sesli Ekran Paylaşımı (WebRTC UDP):** Tarayıcıdaki anime/film sitelerini sesli ve akıcı paylaşma.
+* **Çift Yönlü Tam Dosya Paylaşımı (`Dosyalar` Sekmesi):** İnternet zayıfsa veya büyük bir MKV'yi stream etmek istemiyorsan, dosyayı doğrudan arkadaşına (veya arkadaşın sana!) gönderebilirsin. Bellek şişirmeden (`< 2 MB RAM`) parça parça akar, bağlantı kopsa bile kaldığı byte'tan devam eder (**HTTP Range Resume**) ve inince tek tık **`▶ 0 Ping İzle`** ile yerel eşleştirmede açılır.
 * **Anime & Sinema Konforu:** Çoklu bölüm çalma listesi + otomatik sonraki bölüm, **OP Atla (+85sn)**, harici `.ass`/`.srt` altyazıyı arkadaşına otomatik aktarma, sürükle-bırak (Drag & Drop), canlı altyazı/görüntü ayarları ve Radmin IP geçmişi.
 
 ---

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use izleme_shared::{
     now_unix_ms, ChatMessage, MediaSource, PlaybackState, RoomSnapshot, RoomUser, ServerMessage,
-    SharedSubtitle,
+    SharedFileTransfer, SharedSubtitle,
 };
 use rand::Rng;
 use tokio::sync::{mpsc, RwLock};
@@ -29,6 +29,13 @@ pub struct StoredSubtitle {
     pub bytes: Bytes,
 }
 
+pub struct StoredFileTransfer {
+    pub info: SharedFileTransfer,
+    pub path: PathBuf,
+    /// true ise geçici staging dosyasıdır (oda kapanınca diskten temizlenir).
+    pub is_temp_staged: bool,
+}
+
 pub struct Room {
     pub code: String,
     pub password: Option<String>,
@@ -40,6 +47,7 @@ pub struct Room {
     pub next_chat_id: u64,
     pub subtitle: Option<StoredSubtitle>,
     pub next_sub_version: u64,
+    pub transfers: Vec<StoredFileTransfer>,
 }
 
 impl Room {
@@ -54,6 +62,15 @@ impl Room {
             next_chat_id: 1,
             subtitle: None,
             next_sub_version: 1,
+            transfers: Vec::new(),
+        }
+    }
+
+    pub fn cleanup_temp_transfers(&mut self) {
+        for tr in self.transfers.drain(..) {
+            if tr.is_temp_staged {
+                let _ = std::fs::remove_file(&tr.path);
+            }
         }
     }
 
@@ -70,6 +87,7 @@ impl Room {
             playback: self.playback.clone(),
             chat_history: self.chat_history.iter().cloned().collect(),
             active_subtitle: self.subtitle.as_ref().map(|s| s.info.clone()),
+            shared_files: self.transfers.iter().map(|t| t.info.clone()).collect(),
         }
     }
 
@@ -248,6 +266,7 @@ impl AppState {
 
         if let Some(removed) = room.members.remove(user_id) {
             if room.members.is_empty() && room.share_peers.is_empty() {
+                room.cleanup_temp_transfers();
                 rooms.remove(room_code);
                 return;
             }

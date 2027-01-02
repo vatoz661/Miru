@@ -8,7 +8,7 @@ use izleme_server::{
 };
 use izleme_shared::{
     now_unix_ms, ChatMessage, ClientMessage, MediaSource, PlaybackState, RoomUser, ServerMessage,
-    SharedSubtitle,
+    SharedFileTransfer, SharedSubtitle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,10 @@ use crate::net::{to_http_base_url, to_ws_url, NetClient, NetEvent};
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, BG_CARD, BG_MAIN, BG_PANEL, BORDER, DANGER, SUCCESS, TEXT_MUTED,
     WARNING,
+};
+use crate::transfer::{
+    default_download_dir, format_bytes, format_eta, start_resumable_download,
+    start_streaming_upload, ActiveTransfer, TransferDirection, TransferStatus,
 };
 use crate::upnp::{open_upnp_port_blocking, UpnpMapping};
 use crate::video_host::{global_cursor_pos, VideoHost};
@@ -57,6 +61,7 @@ enum DrawerTab {
     Chat,
     AudioSub,
     Playlist,
+    Files,
     Settings,
 }
 
@@ -152,11 +157,13 @@ pub struct IzlemeApp {
     last_sub_version: u64,
     pending_self_sub_name: Option<String>,
 
-    // Çalma listesi & link girişi
+    // Çalma listesi & dosya paylaşımı
     playlist: Vec<QueueItem>,
     playlist_index: Option<usize>,
     auto_next: bool,
     url_input: String,
+    shared_files: Vec<SharedFileTransfer>,
+    active_transfers: Vec<ActiveTransfer>,
 
     // Tam ekran & oynatıcı kontrolleri
     is_fullscreen: bool,
@@ -309,6 +316,8 @@ impl IzlemeApp {
             playlist_index: None,
             auto_next,
             url_input: String::new(),
+            shared_files: Vec::new(),
+            active_transfers: Vec::new(),
             is_fullscreen: false,
             last_cursor_pos: global_cursor_pos(),
             last_mouse_activity: Instant::now(),
@@ -611,6 +620,11 @@ impl IzlemeApp {
         self.last_sub_version = 0;
         self.pending_self_sub_name = None;
         self.last_applied_seq = 0;
+        self.shared_files.clear();
+        for tr in &self.active_transfers {
+            tr.cancel_now();
+        }
+        self.active_transfers.clear();
         self.playback = PlaybackState::default();
         self.screen = AppScreen::Lobby;
     }
@@ -794,6 +808,7 @@ impl IzlemeApp {
                 self.room_code = Some(snapshot.room_code);
                 self.users = snapshot.users;
                 self.chat_messages = snapshot.chat_history;
+                self.shared_files = snapshot.shared_files;
                 self.clock_offset_ms = server_time_ms as i64 - now_unix_ms() as i64;
                 self.status_banner = None;
                 self.last_sub_version = 0;
@@ -870,6 +885,23 @@ impl IzlemeApp {
             }
             ServerMessage::SubtitleShared { subtitle } => {
                 self.handle_shared_subtitle(subtitle);
+            }
+            ServerMessage::FileTransferAdded { file } => {
+                self.shared_files.retain(|f| f.id != file.id);
+                let note = format!(
+                    "Yeni dosya paylaşıldı ({}): {} ({})",
+                    file.sender_name,
+                    file.file_name,
+                    format_bytes(file.size_bytes)
+                );
+                if self.osd_chat_enabled && self.mpv_state.running {
+                    self.mpv.show_osd(&note, 4500);
+                }
+                self.status_banner = Some((note, SUCCESS));
+                self.shared_files.push(file);
+            }
+            ServerMessage::FileTransferRemoved { transfer_id } => {
+                self.shared_files.retain(|f| f.id != transfer_id);
             }
             ServerMessage::Pong {
                 client_time_ms,
@@ -1352,6 +1384,97 @@ impl IzlemeApp {
             let target = self.playback.estimated_position(self.estimated_server_now_ms());
             self.mpv
                 .apply_remote_sync(self.playback.is_playing, Some(target), self.playback.speed);
+        }
+    }
+
+    fn pick_and_send_files(&mut self, ctx: &egui::Context) {
+        let Some(code) = self.room_code.clone() else {
+            self.status_banner = Some((
+                "Dosya göndermek için önce bir odaya katıl veya oda kur.".into(),
+                WARNING,
+            ));
+            return;
+        };
+
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                "Video / Altyazı / Tüm Dosyalar",
+                &["mkv", "mp4", "webm", "avi", "mov", "ass", "srt", "vtt", "zip", "7z", "rar"],
+            )
+            .add_filter("Tüm Dosyalar", &["*"])
+            .pick_files()
+        else {
+            return;
+        };
+
+        for path in files {
+            if let Some(srv) = &self.hosted_server {
+                // Ev sahibiysen sıfır kopyalamayla doğrudan diskinden indirilebilir yap!
+                match srv.register_local_transfer(&code, &self.username, path) {
+                    Ok(info) => {
+                        self.status_banner = Some((
+                            format!("Paylaşıldı (arkadaşın indirebilir): {}", info.file_name),
+                            SUCCESS,
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((e, DANGER));
+                    }
+                }
+            } else {
+                // Arkadaşsan parça parça (64 KB streaming) ev sahibine yükle!
+                match start_streaming_upload(
+                    &self.server_url,
+                    &code,
+                    self.username.clone(),
+                    path,
+                    ctx.clone(),
+                ) {
+                    Ok(tr) => {
+                        self.active_transfers.insert(0, tr);
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((e, DANGER));
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_downloaded_video_local_sync(&mut self, path: PathBuf) {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "video.mkv".into());
+
+        // Eğer odada zaten aynı dosya LocalFile olarak bekleniyorsa direkt eşleştir, yoksa odaya LocalFile aç!
+        let matching_existing = matches!(
+            &self.playback.media,
+            MediaSource::LocalFile { file_name: existing, .. } if existing == &file_name
+        );
+
+        if matching_existing && self.loaded_local_path.is_none() {
+            let wid = self.video_host.wid();
+            let path_str = path.to_string_lossy().to_string();
+            self.mpv
+                .load_media(&path_str, !self.playback.is_playing, &self.hwdec_mode, wid);
+            self.mpv.apply_tuning(self.tuning.clone());
+            self.loaded_media_key = path_str;
+            self.loaded_local_path = Some(path);
+            self.net.send(ClientMessage::UpdateStatus {
+                is_buffering: false,
+                local_file_ready: true,
+            });
+            let target = self.playback.estimated_position(self.estimated_server_now_ms());
+            self.mpv
+                .apply_remote_sync(self.playback.is_playing, Some(target), self.playback.speed);
+        } else {
+            self.playlist.push(QueueItem {
+                title: file_name,
+                kind: QueueItemKind::LocalSync(path),
+            });
+            let idx = self.playlist.len() - 1;
+            self.play_playlist_index(idx, false);
         }
     }
 
@@ -2131,8 +2254,14 @@ impl IzlemeApp {
                                 self.toggle_fullscreen(ctx);
                             }
 
-                            let tabs = [
+                            let files_lbl = if self.shared_files.is_empty() {
+                                "Dosyalar".to_string()
+                            } else {
+                                format!("Dosyalar ({})", self.shared_files.len())
+                            };
+                            let tabs: [(DrawerTab, &str); 5] = [
                                 (DrawerTab::Settings, "Ayarlar"),
+                                (DrawerTab::Files, &files_lbl),
                                 (DrawerTab::Playlist, "Bölümler"),
                                 (DrawerTab::AudioSub, "Ses & Altyazı"),
                                 (DrawerTab::Chat, "Sohbet"),
@@ -2178,6 +2307,7 @@ impl IzlemeApp {
                         DrawerTab::Chat => self.render_drawer_chat(ui),
                         DrawerTab::AudioSub => self.render_drawer_audio_sub(ui),
                         DrawerTab::Playlist => self.render_drawer_playlist(ui),
+                        DrawerTab::Files => self.render_drawer_files(ui, ctx),
                         DrawerTab::Settings => self.render_drawer_settings(ui),
                     }
                 });
@@ -2950,6 +3080,298 @@ impl IzlemeApp {
         }
     }
 
+    fn render_drawer_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section_title(ui, "Tam Dosya Gönder / Al (Çift Yönlü)");
+        ui.label(
+            RichText::new(
+                "İnternet yavaşsa videoyu stream etmek yerine arkadaşınla dosyayı tam olarak paylaş; indirdikten sonra 0 ping ile kendi diskinizden izleyin!",
+            )
+            .size(11.5)
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let can_send = self.room_code.is_some();
+            if ui
+                .add_enabled(
+                    can_send,
+                    egui::Button::new(
+                        RichText::new("+ Dosya Gönder (Video / Altyazı)")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT),
+                )
+                .clicked()
+            {
+                self.pick_and_send_files(ctx);
+            }
+            if ui.button("Klasörü Aç").clicked() {
+                open_folder_in_explorer(&default_download_dir());
+            }
+        });
+
+        ui.add_space(10.0);
+
+        let mut play_video_path: Option<PathBuf> = None;
+        let mut load_sub_path: Option<PathBuf> = None;
+        let mut clear_transfer_idx: Option<usize> = None;
+        let mut start_dl: Option<(SharedFileTransfer, PathBuf)> = None;
+        let mut remove_shared_id: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("drawer_files_scroll")
+            .show(ui, |ui| {
+                // 1) Aktif & Tamamlanan Yükleme/İndirmeler
+                if !self.active_transfers.is_empty() {
+                    section_title(ui, "Aktarımlar");
+                    for (idx, tr) in self.active_transfers.iter().enumerate() {
+                        let status = tr.current_status();
+                        let dir_txt = match tr.direction {
+                            TransferDirection::Upload => "↑ Gönderiliyor",
+                            TransferDirection::Download => "↓ İndiriliyor",
+                        };
+                        egui::Frame::NONE
+                            .fill(BG_CARD)
+                            .corner_radius(8.0)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&tr.file_name)
+                                            .strong()
+                                            .size(12.5)
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if matches!(status, TransferStatus::Active) {
+                                            if ui.small_button("İptal").clicked() {
+                                                tr.cancel_now();
+                                            }
+                                        } else if ui.small_button("✕").clicked() {
+                                            clear_transfer_idx = Some(idx);
+                                        }
+                                    });
+                                });
+
+                                let prog = tr.progress();
+                                ui.add(
+                                    egui::ProgressBar::new(prog)
+                                        .desired_height(14.0)
+                                        .show_percentage(),
+                                );
+
+                                match status {
+                                    TransferStatus::Active => {
+                                        let done = tr.done();
+                                        let spd = tr.speed();
+                                        let rem = tr.total_bytes.saturating_sub(done);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{dir_txt} • {} / {} • {}/s • Kalan: {}",
+                                                format_bytes(done),
+                                                format_bytes(tr.total_bytes),
+                                                format_bytes(spd),
+                                                format_eta(rem, spd)
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    TransferStatus::Completed(saved) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✓ Tamamlandı ({})",
+                                                format_bytes(tr.total_bytes)
+                                            ))
+                                            .size(11.5)
+                                            .color(SUCCESS),
+                                        );
+                                        if tr.direction == TransferDirection::Download {
+                                            ui.horizontal(|ui| {
+                                                if is_video_file(&saved)
+                                                    && ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("▶ 0 Ping İzle")
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(Color32::from_rgb(32, 140, 96)),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    play_video_path = Some(saved.clone());
+                                                }
+                                                if is_subtitle_file(&saved)
+                                                    && ui.small_button("+ Altyazıyı Yükle").clicked()
+                                                {
+                                                    load_sub_path = Some(saved.clone());
+                                                }
+                                            });
+                                        }
+                                    }
+                                    TransferStatus::Cancelled => {
+                                        ui.label(
+                                            RichText::new("İptal edildi (İndir'e basarsan devam eder)")
+                                                .size(11.0)
+                                                .color(WARNING),
+                                        );
+                                    }
+                                    TransferStatus::Failed(err) => {
+                                        ui.label(RichText::new(err).size(11.0).color(DANGER));
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                    ui.add_space(6.0);
+                }
+
+                // 2) Odada Paylaşılan Dosyalar
+                section_title(ui, "Odadaki Paylaşılan Dosyalar");
+                if self.shared_files.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Henüz dosya paylaşılmadı. Yukarıdan '+ Dosya Gönder' ile arkadaşına istediğin büyüklükte video gönderebilirsin.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                } else {
+                    let dl_dir = default_download_dir();
+                    for item in &self.shared_files {
+                        let default_dest = dl_dir.join(&item.file_name);
+                        let existing_len = std::fs::metadata(&default_dest)
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let already_done =
+                            item.size_bytes > 0 && existing_len == item.size_bytes;
+                        let is_downloading = self.active_transfers.iter().any(|t| {
+                            t.id == item.id && matches!(t.current_status(), TransferStatus::Active)
+                        });
+
+                        egui::Frame::NONE
+                            .fill(BG_CARD)
+                            .corner_radius(8.0)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(&item.file_name)
+                                        .strong()
+                                        .size(12.5)
+                                        .color(Color32::WHITE),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} • Gönderen: {}",
+                                        format_bytes(item.size_bytes),
+                                        item.sender_name
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if already_done {
+                                        ui.label(
+                                            RichText::new("✓ İndirildi").size(11.5).color(SUCCESS),
+                                        );
+                                        if is_video_file(&default_dest)
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("▶ 0 Ping İzle")
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(Color32::from_rgb(32, 140, 96)),
+                                                )
+                                                .clicked()
+                                        {
+                                            play_video_path = Some(default_dest.clone());
+                                        }
+                                    } else if !is_downloading {
+                                        let dl_lbl = if existing_len > 0
+                                            && existing_len < item.size_bytes
+                                        {
+                                            let pct = ((existing_len as f64
+                                                / item.size_bytes as f64)
+                                                * 100.0)
+                                                as u64;
+                                            format!("Devam Et (%{pct})")
+                                        } else {
+                                            "İndir".to_string()
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(dl_lbl)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(ACCENT),
+                                            )
+                                            .clicked()
+                                        {
+                                            start_dl = Some((item.clone(), default_dest.clone()));
+                                        }
+                                        if ui.small_button("Farklı Kaydet").clicked() {
+                                            if let Some(custom) = rfd::FileDialog::new()
+                                                .set_file_name(&item.file_name)
+                                                .save_file()
+                                            {
+                                                start_dl = Some((item.clone(), custom));
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("İndiriliyor...").size(11.5).color(WARNING),
+                                        );
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("✕").on_hover_text("Listeden kaldır").clicked() {
+                                            remove_shared_id = Some(item.id.clone());
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+
+        if let Some(idx) = clear_transfer_idx {
+            self.active_transfers.remove(idx);
+        }
+        if let Some((item, dest)) = start_dl {
+            self.active_transfers.retain(|t| t.id != item.id);
+            let tr = start_resumable_download(
+                &self.server_url,
+                item.id,
+                item.file_name,
+                &item.download_path,
+                item.size_bytes,
+                dest,
+                ctx.clone(),
+            );
+            self.active_transfers.insert(0, tr);
+        }
+        if let Some(id) = remove_shared_id {
+            self.net.send(ClientMessage::RemoveSharedFile { transfer_id: id });
+        }
+        if let Some(p) = play_video_path {
+            self.open_downloaded_video_local_sync(p);
+        }
+        if let Some(p) = load_sub_path {
+            self.load_and_share_subtitle(p);
+        }
+    }
+
     fn render_drawer_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt("drawer_settings_scroll")
@@ -3186,6 +3608,37 @@ fn percent_encode_query(input: &str) -> String {
         }
     }
     out
+}
+
+fn is_video_file(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mkv" | "mp4" | "webm" | "avi" | "mov" | "m4v" | "ts" | "flv")
+    )
+}
+
+fn is_subtitle_file(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("ass" | "ssa" | "srt" | "vtt" | "sub")
+    )
+}
+
+fn open_folder_in_explorer(dir: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+    }
 }
 
 fn open_in_default_browser(url: &str) {
