@@ -19,13 +19,11 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p izleme-client --target "$PWD\release_artifacts"
-
-
       
-name: Upload workflow artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: Miru-Win64-Release
-        path: |
-          release_artifacts/Izleme.7z
-          release_artifacts/Izleme-Portable.zip
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Miru-Win64-Release
+          path: |
+            release_artifacts/Izleme.7z
+            release_artifacts/Izleme-Portable.zip
