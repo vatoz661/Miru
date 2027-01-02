@@ -127,8 +127,6 @@ enum MpvCmd {
         seek_to: Option<f64>,
         speed: f64,
     },
-    /// Küçük kayma için yumuşak hız ayarı (seek atmadan sessizce eşitler).
-    SetSpeedSilent(f64),
     SetPausedLocal(bool),
     SeekLocal(f64),
     SetSpeedLocal(f64),
@@ -190,10 +188,6 @@ impl MpvController {
             seek_to,
             speed,
         });
-    }
-
-    pub fn set_speed_silent(&self, speed: f64) {
-        let _ = self.cmd_tx.send(MpvCmd::SetSpeedSilent(speed));
     }
 
     pub fn set_paused_local(&self, paused: bool) {
@@ -747,10 +741,6 @@ async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
                 json!({ "command": ["set_property", "pause", !is_playing] }),
             )
             .await
-        }
-        MpvCmd::SetSpeedSilent(speed) => {
-            guard.mark_speed(speed);
-            write_ipc_json(writer, json!({ "command": ["set_property", "speed", speed] })).await
         }
         MpvCmd::SetPausedLocal(paused) => {
             guard.mark_pause(paused);

@@ -147,7 +147,6 @@ pub struct IzlemeApp {
     last_drift_check: Instant,
     last_host_heartbeat: Instant,
     pending_seek_target: Option<(f64, Instant)>,
-    speed_nudged: bool,
     last_buffering_reported: bool,
     eof_handled_for_key: String,
     last_sub_version: u64,
@@ -302,7 +301,6 @@ impl IzlemeApp {
             last_drift_check: Instant::now(),
             last_host_heartbeat: Instant::now(),
             pending_seek_target: None,
-            speed_nudged: false,
             last_buffering_reported: false,
             eof_handled_for_key: String::new(),
             last_sub_version: 0,
@@ -745,7 +743,6 @@ impl IzlemeApp {
                         self.playback.speed = speed;
                         self.playback.updated_at_ms = self.estimated_server_now_ms();
                         self.speed_ui = speed;
-                        self.speed_nudged = false;
                         self.pending_seek_target = None;
                         self.emit_sync(is_playing, position_secs, speed, is_seek);
                     }
@@ -902,7 +899,6 @@ impl IzlemeApp {
         let media_changed = force_load || self.playback.media != new_state.media;
         self.playback = new_state.clone();
         self.speed_ui = new_state.speed;
-        self.speed_nudged = false;
         self.pending_seek_target = None;
         let wid = self.video_host.wid();
 
@@ -1120,20 +1116,16 @@ impl IzlemeApp {
             {
                 self.last_drift_check = Instant::now();
                 let expected = self.playback.estimated_position(self.estimated_server_now_ms());
-                let delta = expected - self.mpv_state.position_secs;
-                let abs_delta = delta.abs();
+                let abs_delta = (expected - self.mpv_state.position_secs).abs();
 
-                if abs_delta > 1.8 {
-                    self.speed_nudged = false;
-                    self.mpv
-                        .apply_remote_sync(true, Some(expected), self.playback.speed);
-                } else if abs_delta > 0.45 {
-                    let nudge = if delta > 0.0 { 1.04 } else { 0.96 };
-                    self.speed_nudged = true;
-                    self.mpv.set_speed_silent(self.playback.speed * nudge);
-                } else if self.speed_nudged {
-                    self.speed_nudged = false;
-                    self.mpv.set_speed_silent(self.playback.speed);
+                // Hıza ASLA otomatik dokunma! Sadece gerçek kayma (> 2.0 sn) varsa temiz seek at.
+                if abs_delta > 2.0 {
+                    if let Some(media_path) = self.is_viewing_transcode_stream() {
+                        self.reload_transcode_at(&media_path, expected, false);
+                    } else {
+                        self.mpv
+                            .apply_remote_sync(true, Some(expected), self.playback.speed);
+                    }
                 }
             }
         }
@@ -1555,7 +1547,6 @@ impl IzlemeApp {
         self.playback.is_playing = next_playing;
         self.playback.position_secs = pos;
         self.playback.updated_at_ms = self.estimated_server_now_ms();
-        self.speed_nudged = false;
         self.mpv.set_paused_local(!next_playing);
         self.emit_sync(next_playing, pos, self.speed_ui, false);
     }
@@ -1584,7 +1575,6 @@ impl IzlemeApp {
         self.scrub_value = target;
         self.playback.position_secs = target;
         self.playback.updated_at_ms = self.estimated_server_now_ms();
-        self.speed_nudged = false;
         if let Some(media_path) = self.is_viewing_transcode_stream() {
             self.reload_transcode_at(&media_path, target, !self.playback.is_playing);
         } else {
