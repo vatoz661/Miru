@@ -1,7 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
 
 pub const BG_MAIN: Color32 = Color32::from_rgb(11, 13, 20);
-pub const BG_RAIL: Color32 = Color32::from_rgb(15, 18, 28);
 pub const BG_PANEL: Color32 = Color32::from_rgb(20, 24, 36);
 pub const BG_CARD: Color32 = Color32::from_rgb(27, 32, 49);
 pub const BORDER: Color32 = Color32::from_rgb(42, 49, 74);

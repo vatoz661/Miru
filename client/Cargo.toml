@@ -13,6 +13,7 @@ izleme-shared = { path = "../shared" }
 izleme-server = { path = "../server" }
 eframe = { version = "0.31", features = ["persistence"] }
 futures-util = "0.3"
+raw-window-handle = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }

@@ -100,25 +100,25 @@ pub struct MpvSnapshot {
 #[derive(Debug)]
 pub enum MpvEvent {
     StateUpdated(MpvSnapshot),
-    /// Kullanıcı doğrudan mpv.exe penceresinin içinden duraklattı, oynattı, sardı veya hızı değiştirdi!
+    /// Kullanıcı doğrudan video yüzeyinden duraklattı, oynattı, sardı veya hızı değiştirdi!
     LocalUserAction {
         is_playing: bool,
         position_secs: f64,
         speed: f64,
     },
+    /// Kullanıcı gömülü video üzerinde F tuşuna veya çift tıklamaya bastı -> ana pencereyi tam ekran yap.
+    ToggleFullscreenRequested,
     ProcessExited,
     Error(String),
 }
 
 #[derive(Debug)]
 enum MpvCmd {
-    EnsureStarted {
-        hwdec: String,
-    },
     LoadMedia {
         target: String,
         paused: bool,
         hwdec: String,
+        wid: Option<i64>,
     },
     /// Uzaktan gelen senkronizasyon komutu (yerel yankı algılamasını geçici bastırır).
     ApplyRemoteSync {
@@ -174,17 +174,12 @@ impl MpvController {
         }
     }
 
-    pub fn ensure_started(&self, hwdec: &str) {
-        let _ = self.cmd_tx.send(MpvCmd::EnsureStarted {
-            hwdec: hwdec.to_string(),
-        });
-    }
-
-    pub fn load_media(&self, target: &str, paused: bool, hwdec: &str) {
+    pub fn load_media(&self, target: &str, paused: bool, hwdec: &str, wid: Option<i64>) {
         let _ = self.cmd_tx.send(MpvCmd::LoadMedia {
             target: target.to_string(),
             paused,
             hwdec: hwdec.to_string(),
+            wid,
         });
     }
 
@@ -265,6 +260,7 @@ impl Drop for MpvController {
 #[cfg(windows)]
 async fn launch_and_connect_mpv(
     hwdec: &str,
+    wid: Option<i64>,
 ) -> Result<
     (
         tokio::process::Child,
@@ -284,6 +280,17 @@ async fn launch_and_connect_mpv(
         "--idle=yes",
         "--force-window=yes",
         "--keep-open=yes",
+        "--osc=no",
+        "--osd-bar=no",
+        "--osd-font=Segoe UI",
+        "--osd-font-size=22",
+        "--osd-color=#F4F6FFFF",
+        "--osd-border-size=1.5",
+        "--osd-align-x=left",
+        "--osd-align-y=bottom",
+        "--osd-margin-x=20",
+        "--osd-margin-y=20",
+        "--background-color=#0B0D14",
         &format!("--hwdec={hwdec}"),
         "--sub-auto=fuzzy",
         "--sub-ass=yes",
@@ -291,13 +298,17 @@ async fn launch_and_connect_mpv(
         "--cache-secs=12",
         "--demuxer-max-bytes=24MiB",
         "--volume-max=150",
-        "--osd-font-size=32",
-        "--title=Izleme — mpv Oynatıcı",
         &format!("--input-ipc-server={pipe_name}"),
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
+
+    if let Some(hwnd) = wid {
+        cmd.arg(format!("--wid={hwnd}"));
+    } else {
+        cmd.arg("--title=Izleme — mpv Oynatıcı");
+    }
 
     if let Some(ytdlp) = find_tool_binary("yt-dlp.exe") {
         let escaped = ytdlp.to_string_lossy().replace('\\', "/");
@@ -312,7 +323,6 @@ async fn launch_and_connect_mpv(
         .spawn()
         .map_err(|e| format!("mpv.exe başlatılamadı: {e}"))?;
 
-    // mpv.exe named pipe'ı açana kadar kısa aralıklarla bağlanmayı dene (en fazla 6 sn)
     for _ in 0..75 {
         if let Ok(Some(_)) = child.try_wait() {
             return Err("mpv.exe beklenmedik şekilde kapandı.".into());
@@ -346,25 +356,27 @@ async fn ipc_manager_loop(
     };
 
     while let Some(first_cmd) = cmd_rx.recv().await {
-        let (hwdec, pending_cmd) = match first_cmd {
-            MpvCmd::EnsureStarted { hwdec } => (hwdec, None),
+        let (hwdec, wid, pending_cmd) = match first_cmd {
             MpvCmd::LoadMedia {
                 target,
                 paused,
                 hwdec,
+                wid,
             } => (
                 hwdec.clone(),
+                wid,
                 Some(MpvCmd::LoadMedia {
                     target,
                     paused,
                     hwdec,
+                    wid,
                 }),
             ),
             MpvCmd::CloseWindow | MpvCmd::Stop => continue,
-            other => ("auto-safe".to_string(), Some(other)),
+            other => ("auto-safe".to_string(), None, Some(other)),
         };
 
-        let (mut child, pipe) = match launch_and_connect_mpv(&hwdec).await {
+        let (mut child, pipe) = match launch_and_connect_mpv(&hwdec, wid).await {
             Ok(pair) => pair,
             Err(e) => {
                 send_evt(MpvEvent::Error(e));
@@ -385,10 +397,12 @@ async fn ipc_manager_loop(
             (6, "eof-reached"),
             (7, "media-title"),
             (8, "track-list"),
+            (9, "fullscreen"),
         ];
         for (id, prop) in observed {
             let _ = write_ipc_json(&mut writer, json!({ "command": ["observe_property", id, prop] })).await;
         }
+        let mut last_mpv_fs: Option<bool> = None;
 
         let mut snap = MpvSnapshot {
             running: true,
@@ -422,9 +436,6 @@ async fn ipc_manager_loop(
                             send_evt(MpvEvent::StateUpdated(snap.clone()));
                             send_evt(MpvEvent::ProcessExited);
                             break;
-                        }
-                        Some(MpvCmd::EnsureStarted { .. }) => {
-                            // Zaten açık
                         }
                         Some(cmd) => {
                             if !handle_mpv_cmd(cmd, &mut writer, &mut suppress_until).await {
@@ -520,6 +531,16 @@ async fn ipc_manager_loop(
                                                 send_evt(MpvEvent::StateUpdated(snap.clone()));
                                             }
                                         }
+                                        "fullscreen" => {
+                                            if let Some(fs) = data.and_then(|d| d.as_bool()) {
+                                                if let Some(prev) = last_mpv_fs {
+                                                    if prev != fs {
+                                                        send_evt(MpvEvent::ToggleFullscreenRequested);
+                                                    }
+                                                }
+                                                last_mpv_fs = Some(fs);
+                                            }
+                                        }
                                         "track-list" => {
                                             if let Some(arr) = data {
                                                 if let Ok(tracks) = serde_json::from_value::<Vec<MediaTrack>>(arr.clone()) {
@@ -583,7 +604,7 @@ async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
     suppress_until: &mut Instant,
 ) -> bool {
     match cmd {
-        MpvCmd::EnsureStarted { .. } | MpvCmd::CloseWindow => true,
+        MpvCmd::CloseWindow => true,
         MpvCmd::LoadMedia { target, paused, .. } => {
             *suppress_until = Instant::now() + Duration::from_millis(1200);
             let ok1 = write_ipc_json(writer, json!({ "command": ["set_property", "pause", paused] })).await;

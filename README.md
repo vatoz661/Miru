@@ -4,7 +4,7 @@ Node.js, Electron ve bulut sunucu gerektirmeyen; **Radmin VPN**, Tailscale, Hama
 
 ## Öne Çıkan Özellikler
 
-* **Gerçek `mpv.exe` + Windows Named Pipe IPC:** Video gömme hack'leri yerine orijinal `mpv.exe` kendi donanım hızlandırmalı (Vulkan / D3D11) penceresinde sıfır donmayla çalışır. `mpv.exe` içinden yaptığın `Space`, ileri/geri sarma ve hız değişiklikleri anında arkadaşına eşitlenir; gelen sohbet mesajları tam ekranda **native OSD** olarak görünür.
+* **Tek Pencere Native `mpv.exe` (`--wid`) + Windows Named Pipe IPC:** Ayrı pencere karmaşası ve çirkin varsayılan `mpv` arayüzü (`--osc=no`) yok! Gerçek donanım hızlandırmalı `mpv.exe` doğrudan `Izleme.exe` penceresinin içine native Win32 child pencere olarak gömülür. Alt oynatma çubuğu + sağda açılıp kapanan **4 sekmeli Birleşik Panel** (`Sohbet` | `Ses & Altyazı` | `Bölümler` | `Ayarlar`) sayesinde izlerken tüm ses kanallarına, altyazılara, gecikme/renk ayarlarına ve oda ayarlarına tek ekrandan ulaşırsın. Tam ekranda (`F` / çift tık) paneller ve alt çubuk otomatik gizlenir.
 * **Yankısız Akıllı Senkronizasyon:** Sunucu komutları gönderene geri yansıtmaz (`broadcast_except`). Küçük zaman kaymalarında (`0.45–1.8 sn`) sert `seek` yerine yumuşak hız telafisi (`1.04x / 0.96x`) uygular.
 * **WebRTC UDP Sesli Ekran Paylaşımı (Sıfır Node.js):** Yerleşik Rust sunucusunun sunduğu saf HTML5 WebRTC sayfası ile Chrome/Edge GPU hızlandırmalı **1080p 60fps + sistem sesi** paylaşımı (~50–120 ms UDP P2P).
 * **Tek `.exe` Yerleşik Ev Sahibi Sunucusu:** Ayrı sunucu programı açmana gerek yok. *"Odayı Başlat"* dediğinde sunucu otomatik açılır, **Radmin VPN (`26.x.x.x`)** IP'ni algılar ve tek tıkla kopyalanabilir davet kodu (`26.x.x.x:8080/KOD`) üretir.

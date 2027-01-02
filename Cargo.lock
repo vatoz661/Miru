@@ -1854,6 +1854,7 @@ dependencies = [
  "futures-util",
  "izleme-server",
  "izleme-shared",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",

@@ -5,6 +5,7 @@ mod lan;
 mod mpv_ipc;
 mod net;
 mod theme;
+mod video_host;
 
 use std::sync::Arc;
 
@@ -29,9 +30,9 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Izleme — Radmin VPN Birlikte Anime & Film")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([840.0, 540.0])
+            .with_title("Izleme — Birlikte Anime & Film")
+            .with_inner_size([1320.0, 780.0])
+            .with_min_inner_size([920.0, 560.0])
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
