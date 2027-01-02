@@ -11,10 +11,13 @@ pub enum MediaSource {
         file_name: String,
         duration_secs: Option<f64>,
     },
-    /// Dosya sadece ev sahibinde (host) bulunur; hız sınırlı HTTP Range sunucusundan Radmin/LAN ile akıtılır.
+    /// Dosya sadece ev sahibinde (host) bulunur; doğrudan veya Jellyfin tarzı canlı transcode ile akıtılır.
     HostStream {
         file_name: String,
         media_path: String,
+        /// true ise sunucu canlı GPU/CPU transcode yapıyor (ileri/geri sarma `?start=` ile yapılır).
+        #[serde(default)]
+        transcode: bool,
     },
     /// YouTube, direkt video URL'si veya HLS (.m3u8) linki.
     Url {

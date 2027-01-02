@@ -1,4 +1,5 @@
 mod room;
+pub mod transcode;
 
 use std::io::SeekFrom;
 use std::net::SocketAddr;
@@ -10,7 +11,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Path, State,
+        DefaultBodyLimit, Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse},
@@ -22,11 +23,13 @@ use futures_util::{SinkExt, StreamExt};
 use izleme_shared::{
     decode_header_utf8, now_unix_ms, ClientMessage, MediaSource, ServerMessage, SharedSubtitle,
 };
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::room::{generate_user_id, AppState, StoredSubtitle};
+pub use crate::transcode::{detect_best_encoder, find_ffmpeg_binary, StreamProfile, VideoEncoder};
 
 const WEBRTC_SHARE_HTML: &str = include_str!("webrtc_page.html");
 
@@ -101,6 +104,11 @@ impl EmbeddedServer {
     pub fn set_max_upload_mbps(&self, mbps: u64) {
         // Mbps -> bytes/sec (1 Mbps = 125_000 bytes/sec); 0 = sınırsız
         self.state.set_max_upload_bps(mbps.saturating_mul(125_000));
+    }
+
+    pub fn set_stream_profile(&self, profile: StreamProfile) {
+        let mut guard = self.state.stream_profile.blocking_write();
+        *guard = profile;
     }
 
     pub fn stop(&mut self) {
@@ -195,6 +203,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/share", get(|| async { Html(WEBRTC_SHARE_HTML) }))
         .route("/ws", get(ws_handler))
         .route("/media/current", get(hosted_media_handler))
+        .route("/media/transcode", get(transcoded_media_handler))
         .route(
             "/subtitle/{room_code}",
             post(subtitle_upload_handler)
@@ -573,8 +582,37 @@ async fn hosted_media_handler(
         .into_response()
 }
 
-/// Dosyayı 64 KB parçalar halinde okur ve `max_upload_bps` sınırına göre nefes aldırarak gönderir
-/// (Radmin VPN ve Discord pinginin şişmesini engeller).
+#[derive(Deserialize)]
+struct TranscodeQuery {
+    #[serde(default)]
+    start: f64,
+}
+
+/// Jellyfin tarzı canlı GPU/CPU transcode endpoint'i (`/media/transcode?start=120.5`).
+async fn transcoded_media_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TranscodeQuery>,
+) -> impl IntoResponse {
+    let Some(path) = state.get_hosted_file().await else {
+        return (StatusCode::NOT_FOUND, "Yayınlanan yerel video yok.").into_response();
+    };
+    let profile = state.get_stream_profile().await;
+    match transcode::spawn_transcode_stream(path, q.start.max(0.0), profile) {
+        Ok(stream) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "video/x-matroska"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// Dosyayı küçük 16 KB paketlerle pürüzsüz token-bucket zamanlamasıyla gönderir
+/// (router bufferbloat ve Radmin/Discord ping şişmesini engeller).
 fn throttled_file_stream(
     mut file: tokio::fs::File,
     mut remaining: u64,
@@ -583,23 +621,29 @@ fn throttled_file_stream(
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
 
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut next_send = tokio::time::Instant::now();
+
         while remaining > 0 {
             let to_read = (buf.len() as u64).min(remaining) as usize;
             match file.read(&mut buf[..to_read]).await {
                 Ok(0) => break,
                 Ok(n) => {
                     remaining -= n as u64;
+                    let limit_bps = state.get_max_upload_bps();
+                    if limit_bps > 0 {
+                        let now = tokio::time::Instant::now();
+                        if next_send > now {
+                            tokio::time::sleep_until(next_send).await;
+                        } else {
+                            next_send = now;
+                        }
+                        let micros = (n as u64).saturating_mul(1_000_000) / limit_bps;
+                        next_send += Duration::from_micros(micros.max(200));
+                    }
                     let chunk = Bytes::copy_from_slice(&buf[..n]);
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;
-                    }
-                    let limit_bps = state.get_max_upload_bps();
-                    if limit_bps > 0 {
-                        let delay_ms = (n as u64 * 1000) / limit_bps;
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
                     }
                 }
                 Err(e) => {

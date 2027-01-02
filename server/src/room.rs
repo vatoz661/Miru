@@ -11,6 +11,8 @@ use izleme_shared::{
 use rand::Rng;
 use tokio::sync::{mpsc, RwLock};
 
+use crate::transcode::StreamProfile;
+
 const MAX_CHAT_HISTORY: usize = 100;
 /// Varsayılan upload sınırı: 8 Mbps (1 MB/sn) — Radmin VPN ping şişmesini (bufferbloat) engeller.
 pub const DEFAULT_MAX_UPLOAD_BYTES_PER_SEC: u64 = 1_000_000;
@@ -113,6 +115,7 @@ impl Room {
 pub struct AppState {
     pub rooms: RwLock<HashMap<String, Room>>,
     pub hosted_file: RwLock<Option<PathBuf>>,
+    pub stream_profile: RwLock<StreamProfile>,
     /// Tek PC dosya yayınında upload hız sınırı (byte/sn). 0 = sınırsız.
     pub max_upload_bps: AtomicU64,
 }
@@ -122,12 +125,17 @@ impl AppState {
         Arc::new(Self {
             rooms: RwLock::new(HashMap::new()),
             hosted_file: RwLock::new(None),
+            stream_profile: RwLock::new(StreamProfile::P720_2500k),
             max_upload_bps: AtomicU64::new(DEFAULT_MAX_UPLOAD_BYTES_PER_SEC),
         })
     }
 
     pub async fn get_hosted_file(&self) -> Option<PathBuf> {
         self.hosted_file.read().await.clone()
+    }
+
+    pub async fn get_stream_profile(&self) -> StreamProfile {
+        *self.stream_profile.read().await
     }
 
     pub fn set_max_upload_bps(&self, bytes_per_sec: u64) {

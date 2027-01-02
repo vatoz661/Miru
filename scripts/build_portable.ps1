@@ -21,7 +21,7 @@ New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 
 Copy-Item $ExePath -Destination (Join-Path $AppDir "Izleme.exe") -Force
 
-foreach ($tool in @("mpv.exe", "yt-dlp.exe")) {
+foreach ($tool in @("mpv.exe", "yt-dlp.exe", "ffmpeg.exe")) {
     $src = Join-Path $BinDir $tool
     if (Test-Path $src) {
         Copy-Item $src -Destination (Join-Path $AppDir $tool) -Force

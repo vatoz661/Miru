@@ -10,9 +10,10 @@ Node.js, Electron ve bulut sunucu gerektirmeyen; **Radmin VPN**, Tailscale, Hama
 * **Tek `.exe` Yerleşik Ev Sahibi Sunucusu:** Ayrı sunucu programı açmana gerek yok. *"Odayı Başlat"* dediğinde sunucu otomatik açılır, **Radmin VPN (`26.x.x.x`)** IP'ni algılar ve tek tıkla kopyalanabilir davet kodu (`26.x.x.x:8080/KOD`) üretir.
 * **4 Farklı İzleme Modu:**
   1. **Yerel Eşleştir (0 Ping):** Aynı MKV/MP4 dosyası iki bilgisayarda da varsa sıfır bant genişliğiyle senkronize oynatma.
-  2. **Dosya Yayınla (Tek PC — Upload Hız Sınırlı):** Dosya sadece sendeyse, ayarlanabilir upload sınırı (4 / 8 / 15 Mbps) sayesinde Radmin pingini şişirmeden HTTP Range akışıyla orijinal MKV yayını.
-  3. **YouTube / Direkt Video / HLS Linkleri:** `yt-dlp` entegrasyonu ile doğrudan `mpv.exe` içinde oynatma.
-  4. **Sesli Ekran Paylaşımı (WebRTC UDP):** Tarayıcıdaki anime/film sitelerini sesli ve akıcı paylaşma.
+  2. **Dosya Yayınla (Tek PC — Jellyfin Tarzı Canlı GPU Transcode & 16KB Pacing):** Dosya sadece sendeyse, ekran kartınla (NVIDIA NVENC / AMD AMF / Intel QSV, yoksa CPU `libx264`) 20 Mbps MKV'yi canlı olarak **720p 2.5 Mbps / 1080p 4.5 Mbps / 480p 1.2 Mbps**'e indirerek (`.ass` altyazı ve ses kanalları korunur!) veya Orijinal modda 16 KB token-bucket hız dengeleyiciyle ping şişmeden yayınla.
+  3. **Doğrudan P2P (Otomatik UPnP — Radmin'siz):** Modem destekliyorsa tek tıkla UPnP port yönlendirmesi açarak Radmin VPN'e gerek kalmadan doğrudan P2P bağlantı kur.
+  4. **YouTube / Direkt Video / HLS Linkleri:** `yt-dlp` entegrasyonu ile doğrudan `mpv.exe` içinde oynatma.
+  5. **Sesli Ekran Paylaşımı (WebRTC UDP):** Tarayıcıdaki anime/film sitelerini sesli ve akıcı paylaşma.
 * **Anime & Sinema Konforu:** Çoklu bölüm çalma listesi + otomatik sonraki bölüm, **OP Atla (+85sn)**, harici `.ass`/`.srt` altyazıyı arkadaşına otomatik aktarma, sürükle-bırak (Drag & Drop), canlı altyazı/görüntü ayarları ve Radmin IP geçmişi.
 
 ---

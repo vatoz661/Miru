@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Stroke};
-use izleme_server::{EmbeddedServer, LocalSharePageServer};
+use izleme_server::{
+    detect_best_encoder, find_ffmpeg_binary, EmbeddedServer, LocalSharePageServer, StreamProfile,
+    VideoEncoder,
+};
 use izleme_shared::{
     now_unix_ms, ChatMessage, ClientMessage, MediaSource, PlaybackState, RoomUser, ServerMessage,
     SharedSubtitle,
@@ -16,6 +19,7 @@ use crate::theme::{
     self, ACCENT, ACCENT_SOFT, BG_CARD, BG_MAIN, BG_PANEL, BORDER, DANGER, SUCCESS, TEXT_MUTED,
     WARNING,
 };
+use crate::upnp::{open_upnp_port_blocking, UpnpMapping};
 use crate::video_host::{global_cursor_pos, VideoHost};
 
 const KEY_SERVER_URL: &str = "izleme_server_url";
@@ -26,6 +30,7 @@ const KEY_HWDEC: &str = "izleme_hwdec";
 const KEY_AUTO_NEXT: &str = "izleme_auto_next";
 const KEY_UPLOAD_MBPS: &str = "izleme_upload_mbps";
 const KEY_OSD_CHAT: &str = "izleme_osd_chat";
+const KEY_STREAM_PROFILE: &str = "izleme_stream_profile";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectionState {
@@ -100,14 +105,21 @@ pub struct IzlemeApp {
     room_password_input: String,
     hwdec_mode: String,
     max_upload_mbps: u64,
+    stream_profile: StreamProfile,
+    ffmpeg_available: bool,
+    detected_encoder: Option<VideoEncoder>,
+    encoder_probe_rx: Option<std::sync::mpsc::Receiver<Option<VideoEncoder>>>,
     osd_chat_enabled: bool,
     recent_connections: Vec<RecentConnection>,
 
-    // Radmin VPN / Yerel Ağ & sunucular
+    // Radmin VPN / Yerel Ağ / UPnP Doğrudan P2P & sunucular
     detected_ips: Vec<DetectedIp>,
     selected_ip_idx: usize,
     hosted_server: Option<EmbeddedServer>,
     local_share_ui: Option<LocalSharePageServer>,
+    upnp_mapping: Option<UpnpMapping>,
+    upnp_pending_rx: Option<std::sync::mpsc::Receiver<Result<UpnpMapping, String>>>,
+    transcode_seek_nonce: u64,
 
     // Bağlantı & oda durumu
     net: NetClient,
@@ -210,6 +222,30 @@ impl IzlemeApp {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
 
+        let ffmpeg_available = find_ffmpeg_binary().is_some();
+        let stream_profile = cc
+            .storage
+            .and_then(|s| s.get_string(KEY_STREAM_PROFILE))
+            .map(|id| StreamProfile::from_id(&id))
+            .unwrap_or(if ffmpeg_available {
+                StreamProfile::P720_2500k
+            } else {
+                StreamProfile::Original
+            });
+
+        // GPU kodlayıcıyı arka planda bir kez algıla (açılışı hiç bekletmez!)
+        let encoder_probe_rx = if ffmpeg_available {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx_clone = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(detect_best_encoder());
+                ctx_clone.request_repaint();
+            });
+            Some(rx)
+        } else {
+            None
+        };
+
         let net = NetClient::spawn(cc.egui_ctx.clone());
         let mpv = MpvController::spawn(cc.egui_ctx.clone());
         let local_share_ui = LocalSharePageServer::start().ok();
@@ -232,12 +268,19 @@ impl IzlemeApp {
             room_password_input: String::new(),
             hwdec_mode,
             max_upload_mbps,
+            stream_profile,
+            ffmpeg_available,
+            detected_encoder: None,
+            encoder_probe_rx,
             osd_chat_enabled,
             recent_connections,
             detected_ips,
             selected_ip_idx: 0,
             hosted_server: None,
             local_share_ui,
+            upnp_mapping: None,
+            upnp_pending_rx: None,
+            transcode_seek_nonce: 1,
             net,
             conn_state: ConnectionState::Disconnected,
             room_code: None,
@@ -337,6 +380,126 @@ impl IzlemeApp {
         (local + self.clock_offset_ms).max(0) as u64
     }
 
+    fn refresh_detected_ips(&mut self) {
+        let mut ips = detect_local_ips();
+        if let Some(m) = &self.upnp_mapping {
+            let label = if m.maybe_cgnat {
+                "UPnP Dış IP (CGNAT Olabilir)"
+            } else {
+                "Doğrudan P2P (UPnP — Radmin'siz!)"
+            };
+            ips.retain(|x| x.ip != m.external_ip);
+            ips.insert(
+                0,
+                DetectedIp {
+                    ip: m.external_ip,
+                    label,
+                    priority: 0,
+                },
+            );
+            self.selected_ip_idx = 0;
+        }
+        self.detected_ips = ips;
+        if self.selected_ip_idx >= self.detected_ips.len() {
+            self.selected_ip_idx = 0;
+        }
+    }
+
+    fn start_upnp_port_map(&mut self, ctx: &egui::Context) {
+        let port: u16 = match self.host_port_input.trim().parse() {
+            Ok(p) if p >= 1024 => p,
+            _ => {
+                self.status_banner = Some(("Geçerli bir port girin (1024 - 65535).".into(), DANGER));
+                return;
+            }
+        };
+        if let Some(old) = self.upnp_mapping.take() {
+            old.remove_async();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_c = ctx.clone();
+        self.upnp_pending_rx = Some(rx);
+        self.status_banner = Some(("Modemde UPnP doğrudan P2P portu açılıyor...".into(), WARNING));
+        std::thread::spawn(move || {
+            let res = open_upnp_port_blocking(port);
+            let _ = tx.send(res);
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn poll_background_probes(&mut self) {
+        if let Some(rx) = &self.encoder_probe_rx {
+            if let Ok(enc) = rx.try_recv() {
+                self.detected_encoder = enc;
+                self.encoder_probe_rx = None;
+            }
+        }
+        if let Some(rx) = &self.upnp_pending_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.upnp_pending_rx = None;
+                match res {
+                    Ok(mapping) => {
+                        let msg = if mapping.maybe_cgnat {
+                            format!(
+                                "UPnP açıldı ({}) fakat ISS CGNAT arkasında olabilir. Doğrudan bağlanmazsa Radmin VPN seç.",
+                                mapping.external_ip
+                            )
+                        } else {
+                            format!(
+                                "Doğrudan P2P (UPnP) hazır: {}:{} — Radmin VPN olmadan bağlanabilirsiniz!",
+                                mapping.external_ip, mapping.port
+                            )
+                        };
+                        let col = if mapping.maybe_cgnat { WARNING } else { SUCCESS };
+                        self.upnp_mapping = Some(mapping);
+                        self.refresh_detected_ips();
+                        self.status_banner = Some((msg, col));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((
+                            format!("{e} (Radmin VPN + 720p Transcode ile düşük pingte devam edebilirsin)"),
+                            WARNING,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_viewing_transcode_stream(&self) -> Option<String> {
+        if self.hosted_server.is_some() {
+            return None;
+        }
+        if let MediaSource::HostStream {
+            media_path,
+            transcode: true,
+            ..
+        } = &self.playback.media
+        {
+            Some(media_path.clone())
+        } else {
+            None
+        }
+    }
+
+    fn reload_transcode_at(&mut self, media_path: &str, start_secs: f64, paused: bool) {
+        self.transcode_seek_nonce += 1;
+        let url = format!(
+            "{}{}?start={:.2}&v={}",
+            to_http_base_url(&self.server_url),
+            media_path,
+            start_secs.max(0.0),
+            self.transcode_seek_nonce
+        );
+        let wid = self.video_host.wid();
+        self.mpv.load_media(&url, paused, &self.hwdec_mode, wid);
+        self.mpv.apply_tuning(self.tuning.clone());
+        self.mpv_state.position_secs = start_secs.max(0.0);
+        if !self.is_scrubbing {
+            self.scrub_value = start_secs.max(0.0);
+        }
+    }
+
     fn start_host_room(&mut self) {
         let port: u16 = match self.host_port_input.trim().parse() {
             Ok(p) if p >= 1024 => p,
@@ -354,10 +517,8 @@ impl IzlemeApp {
         match EmbeddedServer::start(port) {
             Ok(srv) => {
                 srv.set_max_upload_mbps(self.max_upload_mbps);
-                self.detected_ips = detect_local_ips();
-                if self.selected_ip_idx >= self.detected_ips.len() {
-                    self.selected_ip_idx = 0;
-                }
+                srv.set_stream_profile(self.stream_profile);
+                self.refresh_detected_ips();
                 self.hosted_server = Some(srv);
                 self.server_url = format!("http://127.0.0.1:{port}");
                 let pass = if self.room_password_input.trim().is_empty() {
@@ -434,6 +595,9 @@ impl IzlemeApp {
         }
         if let Some(srv) = &self.hosted_server {
             srv.set_hosted_file(None);
+        }
+        if let Some(mapping) = self.upnp_mapping.take() {
+            mapping.remove_async();
         }
         self.net.send(ClientMessage::LeaveRoom);
         self.net.disconnect();
@@ -761,20 +925,31 @@ impl IzlemeApp {
                 MediaSource::HostStream {
                     file_name,
                     media_path,
+                    transcode,
                 } => {
                     if self.hosted_server.is_none() {
-                        let stream_url =
-                            format!("{}{}", to_http_base_url(&self.server_url), media_path);
-                        let key = format!("host_stream:{file_name}:{stream_url}");
-                        if self.loaded_media_key != key {
-                            self.mpv.load_media(
-                                &stream_url,
-                                !new_state.is_playing,
-                                &self.hwdec_mode,
-                                wid,
-                            );
-                            self.loaded_media_key = key;
-                            self.loaded_local_path = None;
+                        let start_pos = new_state.estimated_position(self.estimated_server_now_ms());
+                        if *transcode {
+                            let key = format!("host_transcode:{file_name}:{media_path}");
+                            if self.loaded_media_key != key {
+                                self.loaded_media_key = key;
+                                self.loaded_local_path = None;
+                                self.reload_transcode_at(media_path, start_pos, !new_state.is_playing);
+                            }
+                        } else {
+                            let stream_url =
+                                format!("{}{}", to_http_base_url(&self.server_url), media_path);
+                            let key = format!("host_stream:{file_name}:{stream_url}");
+                            if self.loaded_media_key != key {
+                                self.mpv.load_media(
+                                    &stream_url,
+                                    !new_state.is_playing,
+                                    &self.hwdec_mode,
+                                    wid,
+                                );
+                                self.loaded_media_key = key;
+                                self.loaded_local_path = None;
+                            }
                         }
                     }
                 }
@@ -823,6 +998,25 @@ impl IzlemeApp {
 
         let target_pos = new_state.estimated_position(self.estimated_server_now_ms());
         let diff = (self.mpv_state.position_secs - target_pos).abs();
+
+        // Canlı Jellyfin transcode akışında izleyici tarafında seek -> `?start=` ile yeniden başlat!
+        if let Some(media_path) = self.is_viewing_transcode_stream() {
+            if media_changed {
+                return;
+            }
+            if is_seek || (is_heartbeat && diff > 3.0) {
+                self.reload_transcode_at(&media_path, target_pos, !new_state.is_playing);
+                return;
+            }
+            if is_heartbeat {
+                if self.mpv_state.paused == new_state.is_playing {
+                    self.mpv.apply_remote_sync(new_state.is_playing, None, new_state.speed);
+                }
+                return;
+            }
+            self.mpv.apply_remote_sync(new_state.is_playing, None, new_state.speed);
+            return;
+        }
 
         if is_heartbeat && !media_changed {
             // Heartbeat sadece belirgin kayma veya play/pause uyuşmazlığı varsa düzeltir (sıfır zıplama!)
@@ -979,10 +1173,17 @@ impl IzlemeApp {
 
                 if self.room_code.is_some() {
                     if self.hosted_server.is_some() {
+                        let use_transcode =
+                            self.stream_profile.is_transcode() && self.ffmpeg_available;
                         self.net.send(ClientMessage::SetMedia {
                             media: MediaSource::HostStream {
                                 file_name: item.title.clone(),
-                                media_path: "/media/current".into(),
+                                media_path: if use_transcode {
+                                    "/media/transcode".into()
+                                } else {
+                                    "/media/current".into()
+                                },
+                                transcode: use_transcode,
                             },
                         });
                     } else {
@@ -1384,7 +1585,11 @@ impl IzlemeApp {
         self.playback.position_secs = target;
         self.playback.updated_at_ms = self.estimated_server_now_ms();
         self.speed_nudged = false;
-        self.mpv.seek_local(target);
+        if let Some(media_path) = self.is_viewing_transcode_stream() {
+            self.reload_transcode_at(&media_path, target, !self.playback.is_playing);
+        } else {
+            self.mpv.seek_local(target);
+        }
         self.emit_sync(self.playback.is_playing, target, self.speed_ui, true);
     }
 
@@ -1527,12 +1732,32 @@ impl IzlemeApp {
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
                                                         if ui.small_button("Yenile").clicked() {
-                                                            self.detected_ips = detect_local_ips();
-                                                            if self.selected_ip_idx
-                                                                >= self.detected_ips.len()
-                                                            {
-                                                                self.selected_ip_idx = 0;
-                                                            }
+                                                            self.refresh_detected_ips();
+                                                        }
+                                                        let upnp_busy =
+                                                            self.upnp_pending_rx.is_some();
+                                                        if ui
+                                                            .add_enabled(
+                                                                !upnp_busy,
+                                                                egui::Button::new(
+                                                                    RichText::new(if upnp_busy {
+                                                                        "UPnP Açılıyor..."
+                                                                    } else {
+                                                                        "UPnP P2P Aç (Radmin'siz)"
+                                                                    })
+                                                                    .size(11.5)
+                                                                    .color(Color32::WHITE),
+                                                                )
+                                                                .fill(Color32::from_rgb(
+                                                                    32, 128, 92,
+                                                                )),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Modeminden UPnP ile portu otomatik açıp Radmin VPN olmadan doğrudan P2P bağlan",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.start_upnp_port_map(ctx);
                                                         }
                                                     },
                                                 );
@@ -2173,7 +2398,11 @@ impl IzlemeApp {
                 self.mpv_state.position_secs = target;
                 self.playback.position_secs = target;
                 self.playback.updated_at_ms = self.estimated_server_now_ms();
-                self.mpv.seek_local(target);
+                if let Some(media_path) = self.is_viewing_transcode_stream() {
+                    self.reload_transcode_at(&media_path, target, !self.playback.is_playing);
+                } else {
+                    self.mpv.seek_local(target);
+                }
                 self.emit_sync(self.playback.is_playing, target, self.speed_ui, true);
             }
             ui.label(
@@ -2735,7 +2964,38 @@ impl IzlemeApp {
         egui::ScrollArea::vertical()
             .id_salt("drawer_settings_scroll")
             .show(ui, |ui| {
-                section_title(ui, "Tek PC Yayın Upload Sınırı (Ping Koruması)");
+                section_title(ui, "Tek PC Yayın Kalitesi (Jellyfin Transcode)");
+                ui.horizontal_wrapped(|ui| {
+                    for prof in [
+                        StreamProfile::P720_2500k,
+                        StreamProfile::P1080_4500k,
+                        StreamProfile::P480_1200k,
+                        StreamProfile::Original,
+                    ] {
+                        let enabled = !prof.is_transcode() || self.ffmpeg_available;
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                pill_button(prof.label(), self.stream_profile == prof),
+                            )
+                            .clicked()
+                        {
+                            self.stream_profile = prof;
+                            if let Some(srv) = &self.hosted_server {
+                                srv.set_stream_profile(prof);
+                            }
+                        }
+                    }
+                });
+                let enc_lbl = match self.detected_encoder {
+                    Some(enc) => format!("Kodlayıcı: {}", enc.label()),
+                    None if self.encoder_probe_rx.is_some() => "GPU kodlayıcı algılanıyor...".into(),
+                    None => "ffmpeg.exe yok (sadece Orijinal mod)".into(),
+                };
+                ui.label(RichText::new(enc_lbl).size(11.5).color(SUCCESS));
+
+                ui.add_space(12.0);
+                section_title(ui, "Orijinal Mod Upload Sınırı (16KB Pacing)");
                 ui.horizontal_wrapped(|ui| {
                     for (mbps, lbl) in [(4, "4 Mbps"), (8, "8 Mbps"), (15, "15 Mbps"), (0, "Limitsiz")]
                     {
@@ -2806,6 +3066,7 @@ impl IzlemeApp {
                 ui.horizontal_wrapped(|ui| {
                     status_pill(ui, "mpv.exe", self.mpv.mpv_available);
                     status_pill(ui, "yt-dlp", self.mpv.ytdlp_available);
+                    status_pill(ui, "FFmpeg Transcode", self.ffmpeg_available);
                     status_pill(ui, "WebRTC UDP", self.local_share_ui.is_some());
                 });
             });
@@ -2821,6 +3082,7 @@ impl eframe::App for IzlemeApp {
         storage.set_string(KEY_HOST_PORT, self.host_port_input.clone());
         storage.set_string(KEY_HWDEC, self.hwdec_mode.clone());
         storage.set_string(KEY_UPLOAD_MBPS, self.max_upload_mbps.to_string());
+        storage.set_string(KEY_STREAM_PROFILE, self.stream_profile.as_id().to_string());
         storage.set_string(
             KEY_OSD_CHAT,
             if self.osd_chat_enabled { "true" } else { "false" }.to_string(),
@@ -2849,6 +3111,7 @@ impl eframe::App for IzlemeApp {
             self.last_mouse_activity = Instant::now();
         }
 
+        self.poll_background_probes();
         self.process_network_events();
         self.process_mpv_events(ctx);
         self.poll_drift_and_eof();
