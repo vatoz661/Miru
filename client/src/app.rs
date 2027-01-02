@@ -133,6 +133,8 @@ pub struct IzlemeApp {
     loaded_local_path: Option<PathBuf>,
     loaded_media_key: String,
     last_drift_check: Instant,
+    last_host_heartbeat: Instant,
+    pending_seek_target: Option<(f64, Instant)>,
     speed_nudged: bool,
     last_buffering_reported: bool,
     eof_handled_for_key: String,
@@ -255,6 +257,8 @@ impl IzlemeApp {
             loaded_local_path: None,
             loaded_media_key: String::new(),
             last_drift_check: Instant::now(),
+            last_host_heartbeat: Instant::now(),
+            pending_seek_target: None,
             speed_nudged: false,
             last_buffering_reported: false,
             eof_handled_for_key: String::new(),
@@ -566,6 +570,7 @@ impl IzlemeApp {
                     is_playing,
                     position_secs,
                     speed,
+                    is_seek,
                 } => {
                     if !matches!(
                         self.playback.media,
@@ -577,7 +582,8 @@ impl IzlemeApp {
                         self.playback.updated_at_ms = self.estimated_server_now_ms();
                         self.speed_ui = speed;
                         self.speed_nudged = false;
-                        self.emit_sync(is_playing, position_secs, speed);
+                        self.pending_seek_target = None;
+                        self.emit_sync(is_playing, position_secs, speed, is_seek);
                     }
                 }
                 MpvEvent::ToggleFullscreenRequested => {
@@ -634,7 +640,7 @@ impl IzlemeApp {
                 self.screen = AppScreen::Cinema;
                 self.drawer_open = true;
                 self.drawer_tab = DrawerTab::Chat;
-                self.apply_remote_playback(snapshot.playback, None, true);
+                self.apply_remote_playback(snapshot.playback, None, true, true, false);
                 if let Some(sub) = snapshot.active_subtitle {
                     self.handle_shared_subtitle(sub);
                 }
@@ -647,6 +653,8 @@ impl IzlemeApp {
                 actor_id,
                 actor_name,
                 server_time_ms,
+                is_seek,
+                is_heartbeat,
             } => {
                 let _ = server_time_ms;
                 let media_changed = self.playback.media != playback.media;
@@ -658,21 +666,31 @@ impl IzlemeApp {
                 }
                 self.last_applied_seq = playback.seq;
 
-                let action_text = if media_changed {
-                    format!("{actor_name} medyayı değiştirdi")
-                } else if playback.is_playing {
-                    format!("{actor_name} oynattı ({})", format_time(playback.position_secs))
-                } else {
-                    format!(
-                        "{actor_name} duraklattı ({})",
-                        format_time(playback.position_secs)
-                    )
-                };
-                if self.osd_chat_enabled && self.mpv_state.running {
-                    self.mpv.show_osd(&action_text, 2400);
+                if !is_heartbeat {
+                    let action_text = if media_changed {
+                        format!("{actor_name} medyayı değiştirdi")
+                    } else if is_seek {
+                        format!("{actor_name} sardı ({})", format_time(playback.position_secs))
+                    } else if playback.is_playing {
+                        format!("{actor_name} oynattı ({})", format_time(playback.position_secs))
+                    } else {
+                        format!(
+                            "{actor_name} duraklattı ({})",
+                            format_time(playback.position_secs)
+                        )
+                    };
+                    if self.osd_chat_enabled && self.mpv_state.running {
+                        self.mpv.show_osd(&action_text, 2400);
+                    }
+                    self.status_banner = Some((action_text, TEXT_MUTED));
                 }
-                self.status_banner = Some((action_text, TEXT_MUTED));
-                self.apply_remote_playback(playback, Some(&actor_id), false);
+                self.apply_remote_playback(
+                    playback,
+                    Some(&actor_id),
+                    false,
+                    is_seek,
+                    is_heartbeat,
+                );
             }
             ServerMessage::ChatBroadcast { message } => {
                 if self.osd_chat_enabled
@@ -714,11 +732,14 @@ impl IzlemeApp {
         new_state: PlaybackState,
         actor_id: Option<&str>,
         force_load: bool,
+        is_seek: bool,
+        is_heartbeat: bool,
     ) {
         let media_changed = force_load || self.playback.media != new_state.media;
         self.playback = new_state.clone();
         self.speed_ui = new_state.speed;
         self.speed_nudged = false;
+        self.pending_seek_target = None;
         let wid = self.video_host.wid();
 
         if media_changed {
@@ -802,13 +823,39 @@ impl IzlemeApp {
 
         let target_pos = new_state.estimated_position(self.estimated_server_now_ms());
         let diff = (self.mpv_state.position_secs - target_pos).abs();
-        let seek_to = if diff > 0.75 || media_changed {
+
+        if is_heartbeat && !media_changed {
+            // Heartbeat sadece belirgin kayma veya play/pause uyuşmazlığı varsa düzeltir (sıfır zıplama!)
+            if self.mpv_state.paused == new_state.is_playing {
+                self.mpv
+                    .apply_remote_sync(new_state.is_playing, Some(target_pos), new_state.speed);
+            } else if diff > 1.6 {
+                self.mpv
+                    .apply_remote_sync(new_state.is_playing, Some(target_pos), new_state.speed);
+            }
+            return;
+        }
+
+        // Açık ileri/geri sarma (is_seek) geldiğinde eşik beklemeden KOŞULSUZ kesin seek uygula!
+        let seek_to = if is_seek || media_changed || diff > 0.5 {
             Some(target_pos)
         } else {
             None
         };
+        if seek_to.is_some() {
+            self.mpv_state.position_secs = target_pos;
+            if !self.is_scrubbing {
+                self.scrub_value = target_pos;
+            }
+        }
         self.mpv
             .apply_remote_sync(new_state.is_playing, seek_to, new_state.speed);
+    }
+
+    fn i_am_room_host(&self) -> bool {
+        self.users
+            .iter()
+            .any(|u| u.is_host && Some(u.id.as_str()) == self.my_user_id.as_deref())
     }
 
     fn poll_drift_and_eof(&mut self) {
@@ -844,8 +891,32 @@ impl IzlemeApp {
             let local_ok = !matches!(self.playback.media, MediaSource::LocalFile { .. })
                 || self.loaded_local_path.is_some();
 
+            // Ev sahibi her 5 saniyede bir referans zamanını gönderir -> tek taraflı kaymalar kendini onarır!
             if is_syncable
                 && local_ok
+                && self.i_am_room_host()
+                && self.mpv_state.running
+                && self.mpv_state.duration_secs > 0.0
+                && !self.is_scrubbing
+                && !self.mpv_state.buffering
+                && !self.mpv_state.eof_reached
+                && self.last_host_heartbeat.elapsed() >= Duration::from_secs(5)
+            {
+                self.last_host_heartbeat = Instant::now();
+                let is_playing = !self.mpv_state.paused;
+                self.playback.is_playing = is_playing;
+                self.playback.position_secs = self.mpv_state.position_secs;
+                self.playback.updated_at_ms = self.estimated_server_now_ms();
+                self.net.send(ClientMessage::Heartbeat {
+                    is_playing,
+                    position_secs: self.mpv_state.position_secs,
+                    speed: self.speed_ui,
+                });
+            }
+
+            if is_syncable
+                && local_ok
+                && !self.i_am_room_host()
                 && self.mpv_state.running
                 && self.playback.is_playing
                 && !self.is_scrubbing
@@ -874,12 +945,13 @@ impl IzlemeApp {
         }
     }
 
-    fn emit_sync(&self, is_playing: bool, position_secs: f64, speed: f64) {
+    fn emit_sync(&self, is_playing: bool, position_secs: f64, speed: f64, is_seek: bool) {
         if self.room_code.is_some() {
             self.net.send(ClientMessage::SyncAction {
                 is_playing,
                 position_secs: position_secs.max(0.0),
                 speed,
+                is_seek,
             });
         }
     }
@@ -922,7 +994,7 @@ impl IzlemeApp {
                         });
                     }
                     if auto_start {
-                        self.emit_sync(true, 0.0, self.speed_ui);
+                        self.emit_sync(true, 0.0, self.speed_ui, true);
                     }
                 } else {
                     self.playback.media = MediaSource::LocalFile {
@@ -948,7 +1020,7 @@ impl IzlemeApp {
                         },
                     });
                     if auto_start {
-                        self.emit_sync(true, 0.0, self.speed_ui);
+                        self.emit_sync(true, 0.0, self.speed_ui, true);
                     }
                 } else {
                     self.playback.media = MediaSource::LocalFile {
@@ -967,7 +1039,7 @@ impl IzlemeApp {
                         },
                     });
                     if auto_start {
-                        self.emit_sync(true, 0.0, self.speed_ui);
+                        self.emit_sync(true, 0.0, self.speed_ui, true);
                     }
                 } else {
                     self.mpv
@@ -1284,7 +1356,7 @@ impl IzlemeApp {
         self.playback.updated_at_ms = self.estimated_server_now_ms();
         self.speed_nudged = false;
         self.mpv.set_paused_local(!next_playing);
-        self.emit_sync(next_playing, pos, self.speed_ui);
+        self.emit_sync(next_playing, pos, self.speed_ui, false);
     }
 
     fn seek_relative(&mut self, delta_secs: f64) {
@@ -1294,12 +1366,26 @@ impl IzlemeApp {
         ) {
             return;
         }
-        let target = (self.mpv_state.position_secs + delta_secs).max(0.0);
+        // Art arda hızlı +10sn / -10sn / → / ← basışlarında bayat mpv süresi yerine son hedef üzerine ekle!
+        let base = match self.pending_seek_target {
+            Some((prev, at)) if at.elapsed() < Duration::from_millis(900) => prev,
+            _ => self.mpv_state.position_secs,
+        };
+        let max_dur = if self.mpv_state.duration_secs > 0.0 {
+            self.mpv_state.duration_secs
+        } else {
+            f64::MAX
+        };
+        let target = (base + delta_secs).clamp(0.0, max_dur);
+
+        self.pending_seek_target = Some((target, Instant::now()));
+        self.mpv_state.position_secs = target;
+        self.scrub_value = target;
         self.playback.position_secs = target;
         self.playback.updated_at_ms = self.estimated_server_now_ms();
         self.speed_nudged = false;
         self.mpv.seek_local(target);
-        self.emit_sync(self.playback.is_playing, target, self.speed_ui);
+        self.emit_sync(self.playback.is_playing, target, self.speed_ui, true);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -2083,10 +2169,12 @@ impl IzlemeApp {
             if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
                 self.is_scrubbing = false;
                 let target = self.scrub_value;
+                self.pending_seek_target = Some((target, Instant::now()));
+                self.mpv_state.position_secs = target;
                 self.playback.position_secs = target;
                 self.playback.updated_at_ms = self.estimated_server_now_ms();
                 self.mpv.seek_local(target);
-                self.emit_sync(self.playback.is_playing, target, self.speed_ui);
+                self.emit_sync(self.playback.is_playing, target, self.speed_ui, true);
             }
             ui.label(
                 RichText::new(format_time(self.mpv_state.duration_secs))
@@ -2325,6 +2413,7 @@ impl IzlemeApp {
                                 self.playback.is_playing,
                                 self.mpv_state.position_secs,
                                 spd,
+                                false,
                             );
                         }
                     }

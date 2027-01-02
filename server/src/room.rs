@@ -261,6 +261,8 @@ impl AppState {
                         actor_id: user_id.to_string(),
                         actor_name: removed.info.name.clone(),
                         server_time_ms: now_unix_ms(),
+                        is_seek: false,
+                        is_heartbeat: false,
                     });
                 }
             }

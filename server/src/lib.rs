@@ -320,6 +320,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 is_playing,
                 position_secs,
                 speed,
+                is_seek,
             } => {
                 if let Some(code) = &current_room {
                     let mut rooms = state.rooms.write().await;
@@ -344,6 +345,50 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 actor_id: user_id.clone(),
                                 actor_name,
                                 server_time_ms: now,
+                                is_seek,
+                                is_heartbeat: false,
+                            },
+                        );
+                    }
+                }
+            }
+            ClientMessage::Heartbeat {
+                is_playing,
+                position_secs,
+                speed,
+            } => {
+                if let Some(code) = &current_room {
+                    let mut rooms = state.rooms.write().await;
+                    if let Some(room) = rooms.get_mut(code) {
+                        let is_host = room
+                            .members
+                            .get(&user_id)
+                            .map(|m| m.info.is_host)
+                            .unwrap_or(false);
+                        if !is_host {
+                            continue;
+                        }
+                        let actor_name = room
+                            .members
+                            .get(&user_id)
+                            .map(|m| m.info.name.clone())
+                            .unwrap_or_else(|| "Ev Sahibi".into());
+                        let now = now_unix_ms();
+                        room.playback.is_playing = is_playing;
+                        room.playback.position_secs = position_secs.max(0.0);
+                        room.playback.speed = speed.clamp(0.25, 4.0);
+                        room.playback.updated_at_ms = now;
+                        room.playback.seq += 1;
+
+                        room.broadcast_except(
+                            &user_id,
+                            &ServerMessage::PlaybackUpdated {
+                                playback: room.playback.clone(),
+                                actor_id: user_id.clone(),
+                                actor_name,
+                                server_time_ms: now,
+                                is_seek: false,
+                                is_heartbeat: true,
                             },
                         );
                     }
@@ -398,6 +443,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             actor_id: user_id.clone(),
                             actor_name,
                             server_time_ms: now,
+                            is_seek: false,
+                            is_heartbeat: false,
                         });
                         room.broadcast(&ServerMessage::ChatBroadcast { message: sys_msg });
                     }

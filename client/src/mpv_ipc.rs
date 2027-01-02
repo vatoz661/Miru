@@ -105,6 +105,7 @@ pub enum MpvEvent {
         is_playing: bool,
         position_secs: f64,
         speed: f64,
+        is_seek: bool,
     },
     /// Kullanıcı gömülü video üzerinde F tuşuna veya çift tıklamaya bastı -> ana pencereyi tam ekran yap.
     ToggleFullscreenRequested,
@@ -344,6 +345,93 @@ async fn write_ipc_json<W: AsyncWriteExt + Unpin>(writer: &mut W, payload: Value
     writer.write_all(line.as_bytes()).await.is_ok()
 }
 
+const SEEK_POS_REQ_ID: u64 = 9991;
+
+/// Kör zamanlayıcı yerine hedef-karşılaştırmalı akıllı yankı filtresi:
+/// Kendi gönderdiğimiz komutun yankısını yutar ama kullanıcının 100ms sonra yaptığı YENİ hamleyi asla yutmaz!
+#[derive(Debug)]
+struct SyncGuard {
+    load_grace_until: Instant,
+    programmatic_seek: Option<(f64, Instant)>,
+    programmatic_pause: Option<(bool, Instant)>,
+    programmatic_speed: Option<(f64, Instant)>,
+}
+
+impl SyncGuard {
+    fn new() -> Self {
+        Self {
+            load_grace_until: Instant::now() + Duration::from_millis(900),
+            programmatic_seek: None,
+            programmatic_pause: None,
+            programmatic_speed: None,
+        }
+    }
+
+    fn in_load_grace(&self) -> bool {
+        Instant::now() < self.load_grace_until
+    }
+
+    fn mark_load(&mut self) {
+        self.load_grace_until = Instant::now() + Duration::from_millis(1100);
+        self.programmatic_seek = None;
+        self.programmatic_pause = None;
+        self.programmatic_speed = None;
+    }
+
+    fn mark_seek(&mut self, target_secs: f64) {
+        self.programmatic_seek = Some((target_secs.max(0.0), Instant::now()));
+    }
+
+    fn mark_pause(&mut self, paused: bool) {
+        self.programmatic_pause = Some((paused, Instant::now()));
+    }
+
+    fn mark_speed(&mut self, speed: f64) {
+        self.programmatic_speed = Some((speed, Instant::now()));
+    }
+
+    fn is_seek_echo(&mut self, settled_pos: f64) -> bool {
+        if self.in_load_grace() {
+            return true;
+        }
+        if let Some((target, at)) = self.programmatic_seek {
+            if at.elapsed() < Duration::from_millis(1800) && (settled_pos - target).abs() < 0.9 {
+                return true;
+            }
+            if at.elapsed() >= Duration::from_millis(1800) {
+                self.programmatic_seek = None;
+            }
+        }
+        false
+    }
+
+    fn is_pause_echo(&mut self, paused: bool) -> bool {
+        if self.in_load_grace() {
+            return true;
+        }
+        if let Some((expected, at)) = self.programmatic_pause {
+            if at.elapsed() < Duration::from_millis(1200) && expected == paused {
+                self.programmatic_pause = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_speed_echo(&mut self, speed: f64) -> bool {
+        if self.in_load_grace() {
+            return true;
+        }
+        if let Some((expected, at)) = self.programmatic_speed {
+            if at.elapsed() < Duration::from_millis(1200) && (expected - speed).abs() < 0.05 {
+                self.programmatic_speed = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(windows)]
 async fn ipc_manager_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<MpvCmd>,
@@ -387,7 +475,6 @@ async fn ipc_manager_loop(
         let (read_half, mut writer) = tokio::io::split(pipe);
         let mut lines = BufReader::new(read_half).lines();
 
-        // mpv özelliklerini izlemeye al (sıfır polling!)
         let observed = [
             (1, "pause"),
             (2, "time-pos"),
@@ -412,13 +499,13 @@ async fn ipc_manager_loop(
         };
         send_evt(MpvEvent::StateUpdated(snap.clone()));
 
-        // Uzaktan veya uygulama butonlarından gelen komutlarda mpv'nin yankısını bastırma penceresi
-        let mut suppress_until = Instant::now() + Duration::from_millis(900);
+        let mut guard = SyncGuard::new();
         let mut last_ui_push = Instant::now();
-        let mut pending_seek_emit = false;
+        // Art arda ok tuşu basışlarını birleştirip sarma bittikten sonra kesin time-pos sorgular
+        let mut seek_settle_deadline: Option<tokio::time::Instant> = None;
 
         if let Some(cmd) = pending_cmd {
-            if !handle_mpv_cmd(cmd, &mut writer, &mut suppress_until).await {
+            if !handle_mpv_cmd(cmd, &mut writer, &mut guard).await {
                 let _ = child.kill().await;
                 send_evt(MpvEvent::ProcessExited);
                 continue;
@@ -426,7 +513,23 @@ async fn ipc_manager_loop(
         }
 
         loop {
+            let settle_sleep = async {
+                if let Some(deadline) = seek_settle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
+                _ = settle_sleep => {
+                    seek_settle_deadline = None;
+                    // mpv'den kesin sarılmış time-pos değerini sorgula (duraklatılmışken bile 100% doğru!)
+                    let _ = write_ipc_json(
+                        &mut writer,
+                        json!({ "command": ["get_property", "time-pos"], "request_id": SEEK_POS_REQ_ID }),
+                    ).await;
+                }
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(MpvCmd::CloseWindow) | None => {
@@ -438,7 +541,7 @@ async fn ipc_manager_loop(
                             break;
                         }
                         Some(cmd) => {
-                            if !handle_mpv_cmd(cmd, &mut writer, &mut suppress_until).await {
+                            if !handle_mpv_cmd(cmd, &mut writer, &mut guard).await {
                                 break;
                             }
                         }
@@ -450,11 +553,27 @@ async fn ipc_manager_loop(
                             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                                 continue;
                             };
+
+                            // Kesin post-seek time-pos cevabı geldi!
+                            if val.get("request_id").and_then(|v| v.as_u64()) == Some(SEEK_POS_REQ_ID) {
+                                if let Some(exact_pos) = val.get("data").and_then(|d| d.as_f64()) {
+                                    snap.position_secs = exact_pos;
+                                    send_evt(MpvEvent::StateUpdated(snap.clone()));
+                                    if snap.duration_secs > 0.0 && !guard.is_seek_echo(exact_pos) {
+                                        send_evt(MpvEvent::LocalUserAction {
+                                            is_playing: !snap.paused,
+                                            position_secs: exact_pos,
+                                            speed: snap.speed,
+                                            is_seek: true,
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+
                             let Some(event_name) = val.get("event").and_then(|v| v.as_str()) else {
                                 continue;
                             };
-
-                            let is_suppressed = Instant::now() < suppress_until;
 
                             match event_name {
                                 "property-change" => {
@@ -466,11 +585,12 @@ async fn ipc_manager_loop(
                                                 let changed = snap.paused != p;
                                                 snap.paused = p;
                                                 send_evt(MpvEvent::StateUpdated(snap.clone()));
-                                                if changed && !is_suppressed && snap.duration_secs > 0.0 {
+                                                if changed && snap.duration_secs > 0.0 && !guard.is_pause_echo(p) {
                                                     send_evt(MpvEvent::LocalUserAction {
                                                         is_playing: !p,
                                                         position_secs: snap.position_secs,
                                                         speed: snap.speed,
+                                                        is_seek: false,
                                                     });
                                                 }
                                             }
@@ -478,16 +598,7 @@ async fn ipc_manager_loop(
                                         "time-pos" => {
                                             if let Some(pos) = data.and_then(|d| d.as_f64()) {
                                                 snap.position_secs = pos;
-                                                if pending_seek_emit && !is_suppressed {
-                                                    pending_seek_emit = false;
-                                                    send_evt(MpvEvent::LocalUserAction {
-                                                        is_playing: !snap.paused,
-                                                        position_secs: snap.position_secs,
-                                                        speed: snap.speed,
-                                                    });
-                                                }
-                                                // Arayüzü saniyede ~4 kez güncelle (CPU %0'a yakın kalır!)
-                                                if last_ui_push.elapsed() >= Duration::from_millis(250) {
+                                                if last_ui_push.elapsed() >= Duration::from_millis(200) {
                                                     last_ui_push = Instant::now();
                                                     send_evt(MpvEvent::StateUpdated(snap.clone()));
                                                 }
@@ -504,11 +615,12 @@ async fn ipc_manager_loop(
                                                 let changed = (snap.speed - spd).abs() > 0.06;
                                                 snap.speed = spd;
                                                 send_evt(MpvEvent::StateUpdated(snap.clone()));
-                                                if changed && !is_suppressed && snap.duration_secs > 0.0 {
+                                                if changed && snap.duration_secs > 0.0 && !guard.is_speed_echo(spd) {
                                                     send_evt(MpvEvent::LocalUserAction {
                                                         is_playing: !snap.paused,
                                                         position_secs: snap.position_secs,
                                                         speed: snap.speed,
+                                                        is_seek: false,
                                                     });
                                                 }
                                             }
@@ -562,18 +674,20 @@ async fn ipc_manager_loop(
                                     }
                                 }
                                 "seek" => {
-                                    if !is_suppressed && snap.duration_secs > 0.0 {
-                                        pending_seek_emit = true;
+                                    if !guard.in_load_grace() && snap.duration_secs > 0.0 {
+                                        // 160ms birleştirme penceresi: hızlı → → → basışlarını tek temiz senkrona birleştirir
+                                        seek_settle_deadline =
+                                            Some(tokio::time::Instant::now() + Duration::from_millis(160));
                                     }
                                 }
                                 "playback-restart" => {
-                                    if pending_seek_emit && !is_suppressed {
-                                        pending_seek_emit = false;
-                                        send_evt(MpvEvent::LocalUserAction {
-                                            is_playing: !snap.paused,
-                                            position_secs: snap.position_secs,
-                                            speed: snap.speed,
-                                        });
+                                    if seek_settle_deadline.is_some() {
+                                        let soon = tokio::time::Instant::now() + Duration::from_millis(60);
+                                        if let Some(cur) = seek_settle_deadline {
+                                            if soon < cur {
+                                                seek_settle_deadline = Some(soon);
+                                            }
+                                        }
                                     }
                                 }
                                 "shutdown" => {
@@ -601,12 +715,12 @@ async fn ipc_manager_loop(
 async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
     cmd: MpvCmd,
     writer: &mut W,
-    suppress_until: &mut Instant,
+    guard: &mut SyncGuard,
 ) -> bool {
     match cmd {
         MpvCmd::CloseWindow => true,
         MpvCmd::LoadMedia { target, paused, .. } => {
-            *suppress_until = Instant::now() + Duration::from_millis(1200);
+            guard.mark_load();
             let ok1 = write_ipc_json(writer, json!({ "command": ["set_property", "pause", paused] })).await;
             let ok2 = write_ipc_json(writer, json!({ "command": ["loadfile", target, "replace"] })).await;
             ok1 && ok2
@@ -616,9 +730,11 @@ async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
             seek_to,
             speed,
         } => {
-            *suppress_until = Instant::now() + Duration::from_millis(700);
+            guard.mark_speed(speed);
+            guard.mark_pause(!is_playing);
             let mut ok = write_ipc_json(writer, json!({ "command": ["set_property", "speed", speed] })).await;
             if let Some(pos) = seek_to {
+                guard.mark_seek(pos);
                 ok = ok
                     && write_ipc_json(
                         writer,
@@ -633,15 +749,15 @@ async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
             .await
         }
         MpvCmd::SetSpeedSilent(speed) => {
-            *suppress_until = Instant::now() + Duration::from_millis(400);
+            guard.mark_speed(speed);
             write_ipc_json(writer, json!({ "command": ["set_property", "speed", speed] })).await
         }
         MpvCmd::SetPausedLocal(paused) => {
-            *suppress_until = Instant::now() + Duration::from_millis(450);
+            guard.mark_pause(paused);
             write_ipc_json(writer, json!({ "command": ["set_property", "pause", paused] })).await
         }
         MpvCmd::SeekLocal(secs) => {
-            *suppress_until = Instant::now() + Duration::from_millis(550);
+            guard.mark_seek(secs);
             write_ipc_json(
                 writer,
                 json!({ "command": ["seek", secs.max(0.0), "absolute", "exact"] }),
@@ -649,7 +765,7 @@ async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
             .await
         }
         MpvCmd::SetSpeedLocal(speed) => {
-            *suppress_until = Instant::now() + Duration::from_millis(450);
+            guard.mark_speed(speed);
             write_ipc_json(writer, json!({ "command": ["set_property", "speed", speed] })).await
         }
         MpvCmd::SetVolume(vol) => {
@@ -701,9 +817,43 @@ async fn handle_mpv_cmd<W: AsyncWriteExt + Unpin>(
             .await
         }
         MpvCmd::Stop => {
-            *suppress_until = Instant::now() + Duration::from_millis(600);
+            guard.mark_load();
             write_ipc_json(writer, json!({ "command": ["stop"] })).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_guard_suppresses_own_seek_echo_but_never_swallows_new_user_seek() {
+        let mut guard = SyncGuard {
+            load_grace_until: Instant::now() - Duration::from_secs(1),
+            programmatic_seek: None,
+            programmatic_pause: None,
+            programmatic_speed: None,
+        };
+        guard.mark_seek(120.0);
+        // mpv aynı hedefe (120.15s) yerleştiyse -> kendi yankımız, yut
+        assert!(guard.is_seek_echo(120.15));
+        // Kullanıcı 100ms sonra +5sn daha (125.2s) ileri bastıysa -> ASLA yutma!
+        assert!(!guard.is_seek_echo(125.2));
+    }
+
+    #[test]
+    fn smart_guard_suppresses_matching_pause_but_forwards_opposite() {
+        let mut guard = SyncGuard {
+            load_grace_until: Instant::now() - Duration::from_secs(1),
+            programmatic_seek: None,
+            programmatic_pause: None,
+            programmatic_speed: None,
+        };
+        guard.mark_pause(true);
+        assert!(!guard.is_pause_echo(false)); // Kullanıcı tersine bastıysa geçir
+        assert!(guard.is_pause_echo(true));   // Kendi yankımızı bir kez yut
+        assert!(!guard.is_pause_echo(true));  // Sonraki hamle geçer
     }
 }
 

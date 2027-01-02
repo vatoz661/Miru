@@ -147,6 +147,15 @@ pub enum ClientMessage {
         is_playing: bool,
         position_secs: f64,
         speed: f64,
+        /// Kullanıcı açıkça ileri/geri sardıysa true (karşı tarafta eşiksiz kesin seek uygular).
+        #[serde(default)]
+        is_seek: bool,
+    },
+    /// Ev sahibinin her 5 saniyede bir gönderdiği hafif referans zamanı (tek taraflı kaymayı kendi onarır).
+    Heartbeat {
+        is_playing: bool,
+        position_secs: f64,
+        speed: f64,
     },
     SetMedia {
         media: MediaSource,
@@ -187,6 +196,12 @@ pub enum ServerMessage {
         actor_id: String,
         actor_name: String,
         server_time_ms: u64,
+        /// true ise alıcı beklemeden kesin seek uygular; false ise sadece büyük kaymada düzeltir.
+        #[serde(default)]
+        is_seek: bool,
+        /// true ise periyodik nabız güncellemesidir (OSD bildirimi basmaz).
+        #[serde(default)]
+        is_heartbeat: bool,
     },
     ChatBroadcast {
         message: ChatMessage,
